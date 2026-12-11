@@ -13,7 +13,7 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSBezierPath, NSColor, NSCursor, NSEvent,
     NSEventModifierFlags, NSScreen, NSScreenSaverWindowLevel, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSNumber, NSPoint, NSRect, NSSize, NSString};
@@ -400,6 +400,8 @@ impl OverlaySession {
                 ]
             };
             unsafe { window.setReleasedWhenClosed(false) };
+            // Show the capture overlay at full size as soon as it is ordered front.
+            window.setAnimationBehavior(NSWindowAnimationBehavior::None);
             window.setLevel(NSScreenSaverWindowLevel);
             window.setOpaque(frozen.is_some());
             window.setBackgroundColor(Some(&NSColor::clearColor()));
