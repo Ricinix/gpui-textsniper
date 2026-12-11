@@ -46,6 +46,7 @@ struct HistoryWriter {
 
 #[derive(Default)]
 struct WriterState {
+    worker_running: bool,
     pending: HashMap<PathBuf, (u64, History)>,
     next_seq: u64,
     flushed_seq: u64,
@@ -54,31 +55,22 @@ struct WriterState {
 impl HistoryWriter {
     fn global() -> &'static Self {
         static WRITER: OnceLock<HistoryWriter> = OnceLock::new();
-        WRITER.get_or_init(|| {
-            let writer = HistoryWriter {
-                state: Mutex::new(WriterState::default()),
-                wake: Condvar::new(),
-                flushed: Condvar::new(),
-            };
-            // Spawn once for the process lifetime; the leaked `'static` reference
-            // lives in `WRITER` so we spawn after init via a helper below.
-            writer
+        WRITER.get_or_init(|| HistoryWriter {
+            state: Mutex::new(WriterState::default()),
+            wake: Condvar::new(),
+            flushed: Condvar::new(),
         })
     }
 
-    fn ensure_thread_started() {
-        static STARTED: OnceLock<()> = OnceLock::new();
-        STARTED.get_or_init(|| {
-            let writer = Self::global();
-            let _ = std::thread::Builder::new()
-                .name("textsniper-history-writer".into())
-                .spawn(move || writer.run_loop());
-        });
-    }
-
-    fn enqueue(&self, path: PathBuf, snapshot: History) -> u64 {
-        Self::ensure_thread_started();
+    fn enqueue(&'static self, path: PathBuf, snapshot: History) -> Result<()> {
         let mut st = self.state.lock().unwrap();
+        if !st.worker_running {
+            std::thread::Builder::new()
+                .name("textsniper-history-writer".into())
+                .spawn(move || self.run_loop())
+                .context("start background history writer")?;
+            st.worker_running = true;
+        }
         st.next_seq = st.next_seq.saturating_add(1);
         let seq = st.next_seq;
         // Overwrite any older un-written snapshot for the same path while
@@ -86,11 +78,10 @@ impl HistoryWriter {
         // into strictly ordered atomic writes without losing the latest state.
         st.pending.insert(path, (seq, snapshot));
         self.wake.notify_one();
-        seq
+        Ok(())
     }
 
     fn flush_all(&self) {
-        Self::ensure_thread_started();
         let mut st = self.state.lock().unwrap();
         let target = st.next_seq;
         while st.flushed_seq < target {
@@ -200,17 +191,16 @@ impl History {
     /// `history.json` path without blocking the calling thread.
     pub fn save(&self) -> Result<()> {
         let path = Self::path()?;
-        self.save_async_to_path(path);
-        Ok(())
+        self.save_async_to_path(path)
     }
 
     /// Schedule an asynchronous, ordered atomic save to an explicit `path`.
-    pub fn save_async_to_path(&self, path: PathBuf) {
-        HistoryWriter::global().enqueue(path, self.clone());
+    pub fn save_async_to_path(&self, path: PathBuf) -> Result<()> {
+        HistoryWriter::global().enqueue(path, self.clone())
     }
 
     /// Block until all previously enqueued background history writes have
-    /// finished hitting disk.
+    /// been attempted.
     pub fn flush_pending_saves() {
         HistoryWriter::global().flush_all();
     }
@@ -309,7 +299,7 @@ mod tests {
         let mut hist = History::default();
         for i in 1..=40 {
             hist.push_in_memory(format!("Capture #{i}"), CaptureKind::Text, 20);
-            hist.save_async_to_path(path.clone());
+            hist.save_async_to_path(path.clone()).unwrap();
         }
 
         History::flush_pending_saves();
@@ -322,7 +312,7 @@ mod tests {
 
         // Rapid clear after burst must also win cleanly.
         hist.entries.clear();
-        hist.save_async_to_path(path.clone());
+        hist.save_async_to_path(path.clone()).unwrap();
         History::flush_pending_saves();
 
         let after_clear = History::load_from_path(&path).expect("cleared history must be valid");

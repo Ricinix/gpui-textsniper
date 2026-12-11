@@ -70,6 +70,12 @@ pub fn start(cx: &mut App) {
         overlay_tx,
     };
     cx.set_global(handle.clone());
+    cx.on_app_quit(|_| {
+        // Wait for enqueued atomic saves before AppKit exits.
+        History::flush_pending_saves();
+        std::future::ready(())
+    })
+    .detach();
 
     let (menu_rx, hotkey_rx) = {
         let state_for_menu = handle.state.clone();

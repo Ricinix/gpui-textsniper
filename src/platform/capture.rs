@@ -595,15 +595,16 @@ pub fn capture_all_displays() -> Result<Vec<FrozenDisplay>> {
                 };
 
                 let filters = build_and_cache_filters_from_content(content_ref, generation);
-                let pairs: Vec<(DisplayInfo, CachedDisplayFilter)> = active_clone
+                let Some(pairs) = active_clone
                     .iter()
-                    .filter_map(|d| filters.get(&d.id).cloned().map(|f| (d.clone(), f)))
-                    .collect();
-
-                if pairs.is_empty() {
-                    let _ = tx.send(Err(anyhow!("no matching displays in shareable content")));
+                    .map(|d| filters.get(&d.id).cloned().map(|f| (d.clone(), f)))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    let _ = tx.send(Err(anyhow!(
+                        "not all active displays are in shareable content"
+                    )));
                     return;
-                }
+                };
 
                 // Dispatch parallel screenshot captures without blocking this XPC queue.
                 let total = pairs.len();
@@ -1064,23 +1065,52 @@ mod tests {
     #[test]
     #[ignore = "requires interactive macOS session with Screen Recording permission"]
     fn capture_region_and_ocr_smoke() {
-        let img = capture_region(SelectionRect {
-            x: 100.0,
-            y: 50.0,
-            width: 400.0,
-            height: 200.0,
-        })
-        .expect("capture_region should succeed without deadlocking");
-        assert!(img.width() > 0 && img.height() > 0);
+        let active = displays();
+        assert!(!active.is_empty(), "the smoke test needs an active display");
+        let sample_region = |display: &DisplayInfo| SelectionRect {
+            x: display.x + display.width / 4.0,
+            y: display.y + display.height / 4.0,
+            width: (display.width / 2.0).min(400.0),
+            height: (display.height / 2.0).min(200.0),
+        };
 
+        invalidate_filter_cache();
+        let img = capture_region(sample_region(&active[0])).expect("live region capture");
+        assert!(!img.is_empty());
         let settings = crate::settings::AppSettings::default();
-        let lines = crate::platform::recognize_text(&img, &settings)
-            .expect("Vision OCR should succeed");
-        eprintln!(
-            "Captured {}x{}, OCR lines: {:?}",
-            img.width(),
-            img.height(),
-            lines
+        crate::platform::recognize_text(&img, &settings).expect("Vision OCR should succeed");
+
+        invalidate_filter_cache();
+        let live_frozen = capture_all_displays().expect("live full-screen snapshots");
+        assert_eq!(live_frozen.len(), active.len());
+        drop(live_frozen);
+
+        invalidate_filter_cache();
+        prefetch_capture_filters();
+        let deadline = Instant::now() + CAPTURE_TIMEOUT;
+        while active
+            .iter()
+            .any(|display| lookup_cached_filter(display.id, false).is_none())
+        {
+            assert!(
+                Instant::now() < deadline,
+                "prefetch did not populate the display cache"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let generation = DISPLAY_GENERATION.load(Ordering::Acquire);
+        let frozen = capture_all_displays().expect("full-screen snapshots with prefetched filters");
+        assert_eq!(
+            DISPLAY_GENERATION.load(Ordering::Acquire),
+            generation,
+            "prefetched snapshot capture should not fall back to live enumeration"
         );
+        assert_eq!(frozen.len(), active.len());
+        for display in &active {
+            let image = crop_frozen_selection(&frozen, sample_region(display))
+                .expect("crop the region from its display snapshot");
+            assert!(!image.is_empty());
+        }
     }
 }

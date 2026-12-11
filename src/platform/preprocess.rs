@@ -120,9 +120,8 @@ pub fn should_upscale_2x(width: u32, height: u32, backing_scale: Option<f64>) ->
     if width == 0 || height == 0 {
         return false;
     }
-    if width.saturating_mul(2) > MAX_IMAGE_DIMENSION
-        || height.saturating_mul(2) > MAX_IMAGE_DIMENSION
-    {
+    // Leave room for the border before doubling the padded image.
+    if width.max(height) > MAX_IMAGE_DIMENSION / 2 - DEFAULT_PADDING_PX {
         return false;
     }
     if height < TINY_HEIGHT_UPSCALE_THRESHOLD {
@@ -508,8 +507,8 @@ pub fn preprocess_for_ocr(image: &CapturedImage) -> Result<PreprocessedImage> {
     let h = image.height();
 
     // 1. Extreme oversize OOM guard (> 4096px on any edge).
-    if let Some((target_w, _target_h)) = oversize_target_dimensions(w, h) {
-        let scale = target_w as f64 / w as f64;
+    if let Some((target_w, target_h)) = oversize_target_dimensions(w, h) {
+        let scale = target_w.max(target_h) as f64 / w.max(h) as f64;
         let scaled = transform_cg_image_core_image(image.cg_image(), Some(scale), None)?;
         return Ok(PreprocessedImage {
             image: CapturedImage::from_cg_image_with_scale(scaled, image.backing_scale()),
@@ -519,9 +518,13 @@ pub fn preprocess_for_ocr(image: &CapturedImage) -> Result<PreprocessedImage> {
     }
 
     let upscale = should_upscale_2x(w, h, image.backing_scale());
-    let pad = should_apply_default_padding(w, h) || upscale;
+    let padding_px = if should_apply_default_padding(w, h) || upscale {
+        DEFAULT_PADDING_PX.min((MAX_IMAGE_DIMENSION - w.max(h)) / 2)
+    } else {
+        0
+    };
 
-    if !upscale && !pad {
+    if padding_px == 0 {
         return Ok(PreprocessedImage {
             image: image.clone(),
             was_upscaled: false,
@@ -535,17 +538,17 @@ pub fn preprocess_for_ocr(image: &CapturedImage) -> Result<PreprocessedImage> {
         // Pad BEFORE 2× Lanczos with half the final padding (12px → 24px after 2×)
         // so tightly cropped edge strokes are surrounded by clean background pixels
         // during Lanczos resampling and avoid edge clipping/ringing.
-        let pre_pad = (DEFAULT_PADDING_PX / 2).max(1);
+        let pre_pad = padding_px / 2;
         let padded = pad_cg_image(image.cg_image(), pre_pad, bg_rgb)?;
         transform_cg_image_core_image(&padded, Some(2.0), None)?
     } else {
-        pad_cg_image(image.cg_image(), DEFAULT_PADDING_PX, bg_rgb)?
+        pad_cg_image(image.cg_image(), padding_px, bg_rgb)?
     };
 
     Ok(PreprocessedImage {
         image: CapturedImage::from_cg_image_with_scale(final_cg, image.backing_scale()),
         was_upscaled: upscale,
-        padding_px: if pad { DEFAULT_PADDING_PX } else { 0 },
+        padding_px,
     })
 }
 
@@ -555,7 +558,7 @@ pub fn preprocess_for_ocr(image: &CapturedImage) -> Result<PreprocessedImage> {
 /// Applies:
 /// - 2× Lanczos upscaling (if size permits `<= 4096px`; capped at 2× so we never
 ///   compound to 4× even if Pass 1 already upscaled),
-/// - 32px border-color padding,
+/// - Up to 32px border-color padding within the dimension limit,
 /// - mild `CIUnsharpMask` sharpening.
 pub fn preprocess_for_retry(
     original: &CapturedImage,
@@ -566,41 +569,39 @@ pub fn preprocess_for_retry(
     }
 
     // First honor the 4096px OOM guard on the base image.
-    let base_cg: CFRetained<CGImage> =
-        if let Some((target_w, _)) = oversize_target_dimensions(original.width(), original.height())
-        {
-            let scale = target_w as f64 / original.width() as f64;
-            transform_cg_image_core_image(original.cg_image(), Some(scale), None)?
-        } else {
-            original.retained_cg_image()
-        };
+    let (width, height) = (original.width(), original.height());
+    let base_cg = if let Some((target_w, target_h)) = oversize_target_dimensions(width, height) {
+        let scale = target_w.max(target_h) as f64 / width.max(height) as f64;
+        transform_cg_image_core_image(original.cg_image(), Some(scale), None)?
+    } else {
+        original.retained_cg_image()
+    };
 
     let w = CGImage::width(Some(&base_cg)) as u32;
     let h = CGImage::height(Some(&base_cg)) as u32;
-    let bg_rgb = sample_cg_image_border_color(&base_cg)?;
+    let max_edge = w.max(h);
 
     // Allow 2× upscale on retry if output fits safely within MAX_IMAGE_DIMENSION
     // (or preserve 2× if Pass 1 already upscaled the small original).
-    let can_upscale_2x = (w + RETRY_PADDING_PX) * 2 <= MAX_IMAGE_DIMENSION
-        && (h + RETRY_PADDING_PX) * 2 <= MAX_IMAGE_DIMENSION;
-    let do_upscale = can_upscale_2x && (pass1_already_upscaled || w.max(h) <= 2000);
+    let can_upscale_2x = max_edge <= MAX_IMAGE_DIMENSION / 2 - RETRY_PADDING_PX;
+    let do_upscale = can_upscale_2x && (pass1_already_upscaled || max_edge <= 2000);
 
-    let enhanced = if do_upscale {
-        let pre_pad = RETRY_PADDING_PX / 2; // 16px → 32px after 2×
-        let padded = pad_cg_image(&base_cg, pre_pad, bg_rgb)?;
-        transform_cg_image_core_image(
-            &padded,
-            Some(2.0),
-            Some((RETRY_UNSHARP_RADIUS, RETRY_UNSHARP_INTENSITY)),
-        )?
+    let padding = if do_upscale {
+        RETRY_PADDING_PX / 2
     } else {
-        let padded = pad_cg_image(&base_cg, RETRY_PADDING_PX, bg_rgb)?;
-        transform_cg_image_core_image(
-            &padded,
-            None,
-            Some((RETRY_UNSHARP_RADIUS, RETRY_UNSHARP_INTENSITY)),
-        )?
+        RETRY_PADDING_PX.min(MAX_IMAGE_DIMENSION.saturating_sub(max_edge) / 2)
     };
+    let base_cg = if padding > 0 {
+        let bg_rgb = sample_cg_image_border_color(&base_cg)?;
+        pad_cg_image(&base_cg, padding, bg_rgb)?
+    } else {
+        base_cg
+    };
+    let enhanced = transform_cg_image_core_image(
+        &base_cg,
+        do_upscale.then_some(2.0),
+        Some((RETRY_UNSHARP_RADIUS, RETRY_UNSHARP_INTENSITY)),
+    )?;
 
     Ok(CapturedImage::from_cg_image_with_scale(
         enhanced,
@@ -765,6 +766,26 @@ mod tests {
         assert_eq!(oversize_target_dimensions(4096, 2048), None);
         assert_eq!(oversize_target_dimensions(6000, 4000), Some((4096, 2731)));
         assert_eq!(oversize_target_dimensions(3000, 6000), Some((2048, 4096)));
+    }
+
+    #[test]
+    fn preprocessing_keeps_both_passes_within_the_pixel_limit() {
+        for (width, height) in [(3, 8192), (2040, 20), (4095, 20)] {
+            let pixels = vec![255; (width * height * 4) as usize];
+            let image = CapturedImage::from_rgba(width, height, &pixels).unwrap();
+            let first = preprocess_for_ocr(&image).unwrap();
+            let retry = preprocess_for_retry(&image, first.was_upscaled).unwrap();
+
+            for processed in [first.image, retry] {
+                assert!(
+                    !processed.is_empty()
+                        && processed.width().max(processed.height()) <= MAX_IMAGE_DIMENSION,
+                    "{width}x{height} became {}x{}",
+                    processed.width(),
+                    processed.height(),
+                );
+            }
+        }
     }
 
     #[test]
