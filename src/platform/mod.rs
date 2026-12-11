@@ -18,7 +18,7 @@ pub use clipboard::{clear_clipboard, read_clipboard, write_clipboard};
 pub use hotkeys::{HotkeyAction, HotkeyHub};
 pub use login_item::set_launch_at_login;
 pub use notification::{play_success_sound, show_hud};
-pub use ocr::recognize_text;
+pub use ocr::{recognize_text, supported_recognition_languages, warmup_vision};
 pub use overlay::{CaptureMode, CaptureOutcome, OverlaySession, SelectionRect};
 pub use permission::{
     ensure_screen_recording, has_screen_recording, open_screen_recording_settings,

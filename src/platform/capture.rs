@@ -1,21 +1,23 @@
 //! Region capture via ScreenCaptureKit at backing-pixel resolution.
 
+use std::ptr::NonNull;
 use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use block2::RcBlock;
-use image::RgbaImage;
 use objc2::AnyThread;
 use objc2::rc::Retained;
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CFData, CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGColorSpace, CGContext, CGDisplayBounds, CGDisplayCopyDisplayMode,
-    CGDisplayMode, CGError, CGGetActiveDisplayList, CGImage, CGImageAlphaInfo, kCGColorSpaceSRGB,
+    CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGDisplayBounds,
+    CGDisplayCopyDisplayMode, CGDisplayMode, CGError, CGGetActiveDisplayList, CGImage,
+    CGImageAlphaInfo, kCGColorSpaceSRGB,
 };
 use objc2_foundation::{NSArray, NSError};
 use objc2_screen_capture_kit::{
-    SCContentFilter, SCDisplay, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
+    SCCaptureResolutionType, SCContentFilter, SCDisplay, SCRunningApplication, SCScreenshotManager,
+    SCShareableContent, SCStreamConfiguration, SCWindow,
 };
 
 use super::overlay::SelectionRect;
@@ -30,16 +32,93 @@ pub struct DisplayInfo {
     pub scale: f64,
 }
 
+/// Zero-copy wrapper around an immutable CoreGraphics `CGImage`.
 #[derive(Debug, Clone)]
 pub struct CapturedImage {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
+    cg_image: CFRetained<CGImage>,
+    width: u32,
+    height: u32,
 }
 
+// SAFETY: `CGImage` is an immutable CoreGraphics/CoreFoundation object whose
+// pixel data cannot be mutated after creation, and CoreFoundation's reference
+// counting (`CFRetain`/`CFRelease`) is thread-safe. Apple's Core Graphics and
+// Vision frameworks explicitly permit passing and reading `CGImageRef` across
+// threads.
+unsafe impl Send for CapturedImage {}
+unsafe impl Sync for CapturedImage {}
+
 impl CapturedImage {
-    pub fn to_rgba_image(&self) -> Option<RgbaImage> {
-        RgbaImage::from_raw(self.width, self.height, self.rgba.clone())
+    /// Wrap a retained `CGImage` directly without copying its pixel buffer.
+    pub fn from_cg_image(cg_image: CFRetained<CGImage>) -> Self {
+        let width = CGImage::width(Some(&cg_image)) as u32;
+        let height = CGImage::height(Some(&cg_image)) as u32;
+        Self {
+            cg_image,
+            width,
+            height,
+        }
+    }
+
+    /// Build a `CapturedImage` from raw 8-bit sRGB straight RGBA bytes (`R,G,B,A`).
+    pub fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Self> {
+        if width == 0 || height == 0 {
+            return Err(anyhow!("image dimensions must be non-zero"));
+        }
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| anyhow!("image dimensions overflow"))?;
+        if rgba.len() != expected_len {
+            return Err(anyhow!(
+                "RGBA buffer length mismatch: expected {expected_len}, got {}",
+                rgba.len()
+            ));
+        }
+
+        let provider = CGDataProvider::with_cf_data(Some(&CFData::from_bytes(rgba)))
+            .ok_or_else(|| anyhow!("could not wrap RGBA pixels"))?;
+        let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
+            .ok_or_else(|| anyhow!("missing sRGB color space"))?;
+        let stride = width as usize * 4;
+        let cg_image = unsafe {
+            CGImage::new(
+                width as usize,
+                height as usize,
+                8,
+                32,
+                stride,
+                Some(&space),
+                CGBitmapInfo(CGImageAlphaInfo::Last.0),
+                Some(&provider),
+                std::ptr::null(),
+                false,
+                CGColorRenderingIntent::RenderingIntentDefault,
+            )
+        }
+        .ok_or_else(|| anyhow!("could not build CGImage from RGBA"))?;
+
+        Ok(Self {
+            cg_image,
+            width,
+            height,
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    pub fn cg_image(&self) -> &CGImage {
+        &self.cg_image
     }
 }
 
@@ -90,7 +169,9 @@ fn select_display(displays: &[DisplayInfo], selection: SelectionRect) -> Option<
         .map(|(_, d)| d.clone())
 }
 
-/// Capture a global-point selection (top-left origin, points) as RGBA at backing pixels.
+/// Capture a global-point selection (top-left origin, points) as a zero-copy
+/// `CGImage` at backing-pixel resolution, excluding all windows belonging to
+/// the current process so capture overlays never appear in the frame.
 pub fn capture_region(selection: SelectionRect) -> Result<CapturedImage> {
     let displays = displays();
     let display = select_display(&displays, selection)
@@ -123,10 +204,16 @@ pub fn capture_region(selection: SelectionRect) -> Result<CapturedImage> {
                             RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
                                 let res = if !error.is_null() {
                                     Err(anyhow!("{}", (*error).localizedDescription()))
-                                } else if image.is_null() {
-                                    Err(anyhow!("ScreenCaptureKit returned no image"))
+                                } else if let Some(ptr) = NonNull::new(image) {
+                                    // SAFETY: ScreenCaptureKit passes a valid,
+                                    // non-owned `CGImageRef` for the duration
+                                    // of the completion block. Retaining it
+                                    // takes an independent +1 CoreFoundation
+                                    // reference with zero pixel copying.
+                                    let retained = CFRetained::retain(ptr);
+                                    Ok(CapturedImage::from_cg_image(retained))
                                 } else {
-                                    cgimage_to_rgba(&*image)
+                                    Err(anyhow!("ScreenCaptureKit returned no image"))
                                 };
                                 let _ = img_tx.send(res);
                             });
@@ -166,13 +253,7 @@ unsafe fn build_screenshot_request(
     let sc_display = find_display(&displays, display.id)
         .ok_or_else(|| anyhow!("display {} not in shareable content", display.id))?;
 
-    let filter = unsafe {
-        SCContentFilter::initWithDisplay_excludingWindows(
-            SCContentFilter::alloc(),
-            &sc_display,
-            &NSArray::from_slice(&[]),
-        )
-    };
+    let filter = unsafe { build_content_filter(content, &sc_display, std::process::id()) };
 
     let filter_scale = unsafe { filter.pointPixelScale() } as f64;
     let scale = if filter_scale > 0.0 {
@@ -189,52 +270,71 @@ unsafe fn build_screenshot_request(
         config.setHeight(pixel_h);
         config.setShowsCursor(false);
         config.setSourceRect(source_rect);
-        // Capture at the display's backing scale.
+        // Capture at the display's highest backing resolution.
+        config.setCaptureResolution(SCCaptureResolutionType::Best);
         config.setScalesToFit(false);
     }
     Ok((filter, config))
+}
+
+/// Exclude the current process via `initWithDisplay_excludingApplications_exceptingWindows`
+/// so overlay/HUD windows are omitted directly by WindowServer without needing
+/// any teardown sleep. Falls back to `initWithDisplay_excludingWindows` by
+/// matching `owningApplication.processID` if the process is absent from
+/// `content.applications()`.
+unsafe fn build_content_filter(
+    content: &SCShareableContent,
+    sc_display: &SCDisplay,
+    current_pid: u32,
+) -> Retained<SCContentFilter> {
+    let applications = unsafe { content.applications() };
+    let own_apps: Vec<Retained<SCRunningApplication>> = applications
+        .iter()
+        .filter(|app| {
+            let pid = unsafe { app.processID() };
+            pid > 0 && pid as u32 == current_pid
+        })
+        .collect();
+
+    if !own_apps.is_empty() {
+        let app_refs: Vec<&SCRunningApplication> = own_apps.iter().map(|a| a.as_ref()).collect();
+        let excluded_apps = NSArray::from_slice(&app_refs);
+        let empty_windows = NSArray::<SCWindow>::from_slice(&[]);
+        return unsafe {
+            SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(
+                SCContentFilter::alloc(),
+                sc_display,
+                &excluded_apps,
+                &empty_windows,
+            )
+        };
+    }
+
+    let windows = unsafe { content.windows() };
+    let own_windows: Vec<Retained<SCWindow>> = windows
+        .iter()
+        .filter(|w| {
+            unsafe { w.owningApplication() }.is_some_and(|app| {
+                let pid = unsafe { app.processID() };
+                pid > 0 && pid as u32 == current_pid
+            })
+        })
+        .collect();
+    let window_refs: Vec<&SCWindow> = own_windows.iter().map(|w| w.as_ref()).collect();
+    let excluded_windows = NSArray::from_slice(&window_refs);
+    unsafe {
+        SCContentFilter::initWithDisplay_excludingWindows(
+            SCContentFilter::alloc(),
+            sc_display,
+            &excluded_windows,
+        )
+    }
 }
 
 fn find_display(displays: &NSArray<SCDisplay>, id: u32) -> Option<Retained<SCDisplay>> {
     displays
         .iter()
         .find(|display| unsafe { display.displayID() } == id)
-}
-
-unsafe fn cgimage_to_rgba(source: &CGImage) -> Result<CapturedImage> {
-    let width = CGImage::width(Some(source));
-    let height = CGImage::height(Some(source));
-    let mut bytes = vec![
-        0u8;
-        width
-            .checked_mul(height)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| anyhow!("invalid capture size"))?
-    ];
-    let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))
-        .ok_or_else(|| anyhow!("missing sRGB color space"))?;
-    let info = CGImageAlphaInfo::PremultipliedLast.0 | (4 << 12); // 32-big
-    let context = unsafe {
-        CGBitmapContextCreate(
-            bytes.as_mut_ptr().cast(),
-            width,
-            height,
-            8,
-            width * 4,
-            Some(&space),
-            info,
-        )
-    }
-    .ok_or_else(|| anyhow!("cannot create bitmap context"))?;
-    let bounds = CGRect::new(CGPoint::ZERO, CGSize::new(width as f64, height as f64));
-    CGContext::draw_image(Some(&context), bounds, Some(source));
-    drop(context);
-
-    Ok(CapturedImage {
-        width: width as u32,
-        height: height as u32,
-        rgba: bytes,
-    })
 }
 
 #[cfg(test)]
@@ -289,6 +389,20 @@ mod tests {
     }
 
     #[test]
+    fn captured_image_is_send_and_sync_and_builds_from_rgba() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<CapturedImage>();
+
+        let pixels = vec![255u8; 64 * 32 * 4];
+        let img = CapturedImage::from_rgba(64, 32, &pixels).expect("valid RGBA");
+        assert_eq!(img.width(), 64);
+        assert_eq!(img.height(), 32);
+        assert!(!img.is_empty());
+        assert_eq!(CGImage::width(Some(img.cg_image())), 64);
+        assert_eq!(CGImage::height(Some(img.cg_image())), 32);
+    }
+
+    #[test]
     #[ignore = "requires interactive macOS session with Screen Recording permission"]
     fn capture_region_and_ocr_smoke() {
         let img = capture_region(SelectionRect {
@@ -298,12 +412,16 @@ mod tests {
             height: 200.0,
         })
         .expect("capture_region should succeed without deadlocking");
-        assert!(img.width > 0 && img.height > 0);
-        assert_eq!(img.rgba.len(), (img.width * img.height * 4) as usize);
+        assert!(img.width() > 0 && img.height() > 0);
 
         let settings = crate::settings::AppSettings::default();
         let lines = crate::platform::recognize_text(&img, &settings)
             .expect("Vision OCR should succeed");
-        eprintln!("Captured {}x{}, OCR lines: {:?}", img.width, img.height, lines);
+        eprintln!(
+            "Captured {}x{}, OCR lines: {:?}",
+            img.width(),
+            img.height(),
+            lines
+        );
     }
 }

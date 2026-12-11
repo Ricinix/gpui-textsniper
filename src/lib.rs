@@ -1,6 +1,7 @@
 //! GPUI TextSniper — a macOS menu-bar OCR utility inspired by TextSniper.
 
 pub mod i18n;
+pub mod ocr_layout;
 pub mod settings;
 
 #[cfg(target_os = "macos")]

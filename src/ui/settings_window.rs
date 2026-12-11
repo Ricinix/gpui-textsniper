@@ -276,10 +276,236 @@ fn recognition_page(
     t: Locale,
     cx: &mut Context<SettingsView>,
 ) -> Vec<gpui::AnyElement> {
-    let mut lang_rows = Vec::with_capacity(RecognitionLanguage::ALL.len());
-    for lang in RecognitionLanguage::ALL {
-        let selected = settings.recognition_language == *lang;
-        let lang = *lang;
+    let supported_ids = platform::supported_recognition_languages();
+    let configured = settings.configured_languages();
+    let is_auto = configured.is_empty();
+    let effective = settings.effective_recognition_languages();
+
+    let summary_text = effective
+        .iter()
+        .map(|&l| t.recognition_language_label(l))
+        .collect::<Vec<_>>()
+        .join(" → ");
+
+    let priority_card: gpui::AnyElement = if is_auto {
+        div()
+            .w_full()
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .bg(rgb(0xffffff))
+            .text_sm()
+            .text_color(rgb(0x52525b))
+            .child(format!("{}{}", t.active_priority_auto_prefix(), summary_text))
+            .into_any_element()
+    } else {
+        let count = configured.len();
+        let mut prio_rows = Vec::with_capacity(count);
+        for (idx, &lang) in configured.iter().enumerate() {
+            let can_up = idx > 0;
+            let can_down = idx + 1 < count;
+            prio_rows.push(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(0xf4f4f5))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(rgb(0x2563eb))
+                                    .text_color(rgb(0xffffff))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(format!("#{}", idx + 1)),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .child(t.recognition_language_label(lang)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .when(can_up, |el| {
+                                el.child(
+                                    div()
+                                        .id(("prio-up", idx))
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .bg(rgb(0xe4e4e7))
+                                        .hover(|el| el.bg(rgb(0xd4d4d8)))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .child("↑")
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            let handle = cx.global::<AppHandle>().clone();
+                                            mutate_settings(&handle, |s| {
+                                                let mut langs = s.configured_languages();
+                                                if idx > 0 && idx < langs.len() {
+                                                    langs.swap(idx - 1, idx);
+                                                    s.set_recognition_languages(langs);
+                                                }
+                                            });
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when(can_down, |el| {
+                                el.child(
+                                    div()
+                                        .id(("prio-down", idx))
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_md()
+                                        .bg(rgb(0xe4e4e7))
+                                        .hover(|el| el.bg(rgb(0xd4d4d8)))
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .child("↓")
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            let handle = cx.global::<AppHandle>().clone();
+                                            mutate_settings(&handle, |s| {
+                                                let mut langs = s.configured_languages();
+                                                if idx + 1 < langs.len() {
+                                                    langs.swap(idx, idx + 1);
+                                                    s.set_recognition_languages(langs);
+                                                }
+                                            });
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(("prio-remove", idx))
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_md()
+                                    .bg(rgb(0xe4e4e7))
+                                    .hover(|el| el.bg(rgb(0xfecaca)))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .child("×")
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        let handle = cx.global::<AppHandle>().clone();
+                                        mutate_settings(&handle, |s| {
+                                            let mut langs = s.configured_languages();
+                                            if idx < langs.len() {
+                                                langs.remove(idx);
+                                                s.set_recognition_languages(langs);
+                                            }
+                                        });
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(0xffffff))
+            .children(prio_rows)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_end()
+                    .child(
+                        div()
+                            .id("reset-auto-languages")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(0xe4e4e7))
+                            .hover(|el| el.bg(rgb(0xd4d4d8)))
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child(t.reset_to_automatic_button())
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                let handle = cx.global::<AppHandle>().clone();
+                                mutate_settings(&handle, |s| {
+                                    s.set_recognition_languages(Vec::new());
+                                });
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
+    };
+
+    let mut lang_rows = Vec::with_capacity(RecognitionLanguage::CONCRETE.len() + 1);
+    lang_rows.push(
+        div()
+            .id("lang-auto")
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .cursor_pointer()
+            .when(is_auto, |el| el.bg(rgb(0xdbeafe)))
+            .hover(|el| el.bg(rgb(0xe4e4e7)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(t.automatic_system_label()),
+            )
+            .when(is_auto, |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(0x2563eb))
+                        .child("✓"),
+                )
+            })
+            .on_click(cx.listener(|_, _, _, cx| {
+                let handle = cx.global::<AppHandle>().clone();
+                mutate_settings(&handle, |s| s.set_recognition_languages(Vec::new()));
+                cx.notify();
+            }))
+            .into_any_element(),
+    );
+
+    for &lang in RecognitionLanguage::CONCRETE {
+        if !lang.is_supported_by(supported_ids) {
+            continue;
+        }
+        let rank = configured.iter().position(|&l| l == lang);
+        let selected = rank.is_some();
         lang_rows.push(
             div()
                 .id(SharedString::from(lang.label()))
@@ -300,19 +526,27 @@ fn recognition_page(
                         .min_w_0()
                         .child(t.recognition_language_label(lang)),
                 )
-                .when(selected, |el| {
+                .when_some(rank, |el, idx| {
                     el.child(
                         div()
                             .flex_shrink_0()
-                            .text_sm()
+                            .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(rgb(0x2563eb))
-                            .child("✓"),
+                            .child(format!("#{}", idx + 1)),
                     )
                 })
                 .on_click(cx.listener(move |_, _, _, cx| {
                     let handle = cx.global::<AppHandle>().clone();
-                    mutate_settings(&handle, |s| s.recognition_language = lang);
+                    mutate_settings(&handle, |s| {
+                        let mut langs = s.configured_languages();
+                        if let Some(pos) = langs.iter().position(|&l| l == lang) {
+                            langs.remove(pos);
+                        } else {
+                            langs.push(lang);
+                        }
+                        s.set_recognition_languages(langs);
+                    });
                     cx.notify();
                 }))
                 .into_any_element(),
@@ -321,6 +555,15 @@ fn recognition_page(
 
     vec![
         heading(t.tab_recognition()).into_any_element(),
+        toggle_row(
+            "toggle-language-correction",
+            t.language_correction_title(),
+            t.language_correction_subtitle(),
+            settings.uses_language_correction,
+            t,
+            cx,
+            |s| s.uses_language_correction = !s.uses_language_correction,
+        ),
         toggle_row(
             "toggle-auto-detect-language",
             t.auto_detect_language_title(),
@@ -335,15 +578,16 @@ fn recognition_page(
             .flex()
             .flex_col()
             .gap_1()
-            .child(label(t.primary_language_title()))
+            .child(label(t.recognition_languages_title()))
             .child(
                 div()
                     .w_full()
                     .text_sm()
                     .text_color(rgb(0x71717a))
-                    .child(t.recognition_language_label(settings.recognition_language)),
+                    .child(t.recognition_languages_subtitle()),
             )
             .into_any_element(),
+        priority_card,
         div()
             .w_full()
             .flex()

@@ -116,6 +116,7 @@ objc2-screen-capture-kit = { version = "0.3", default-features = false, features
     "SCShareableContent",
     "SCStream",
     "block2",
+    "libc",
     "objc2-core-foundation",
     "objc2-core-graphics",
     "objc2-core-media",
@@ -133,6 +134,8 @@ objc2-vision = { version = "0.3", default-features = false, features = [
     "VNRecognizeTextRequest",
     "VNRequest",
     "VNRequestHandler",
+    "VNTypes",
+    "objc2-core-foundation",
     "objc2-core-graphics",
     "std",
 ] }
@@ -148,4 +151,4 @@ name = "GPUI TextSniper"
 identifier = "app.gpui.textsniper"
 short_description = "Capture and extract text from your Mac screen"
 osx_info_plist_exts = ["packaging/Info.plist"]
-osx_minimum_system_version = "13.0"
+osx_minimum_system_version = "14.0"

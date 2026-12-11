@@ -22,6 +22,7 @@ pub enum MenuCommand {
     CapturePrevious,
     OpenImage,
     ToggleKeepLineBreaks,
+    ToggleLanguageCorrection,
     ToggleAdditive,
     ToggleSpeech,
     ToggleSound,
@@ -176,6 +177,14 @@ impl StatusItem {
             t.menu_keep_line_breaks(),
             MenuCommand::ToggleKeepLineBreaks,
             settings.keep_line_breaks,
+        );
+        add_toggle(
+            mtm,
+            &menu,
+            target,
+            t.menu_language_correction(),
+            MenuCommand::ToggleLanguageCorrection,
+            settings.uses_language_correction,
         );
         add_toggle(
             mtm,

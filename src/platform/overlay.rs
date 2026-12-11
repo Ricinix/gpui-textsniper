@@ -22,6 +22,7 @@ pub enum CaptureMode {
     Text,
     TextKeepBreaks,
     TextJoinLines,
+    TextRaw,
     Qr,
     TextWithSpeech,
 }
@@ -152,12 +153,14 @@ define_class!(
                 .charactersIgnoringModifiers()
                 .map(|s| s.to_string().to_lowercase())
                 .unwrap_or_default();
-            // In-capture toggles, as in TextSniper: ⌘L line breaks, ⌘S speech.
+            // In-capture toggles, as in TextSniper: ⌘L line breaks, ⌘S speech, ⌘R raw (no correction).
             let next = match (key.as_str(), self.ivars().mode.get()) {
                 ("l", CaptureMode::TextJoinLines) => CaptureMode::TextKeepBreaks,
                 ("l", _) => CaptureMode::TextJoinLines,
                 ("s", CaptureMode::TextWithSpeech) => CaptureMode::Text,
                 ("s", _) => CaptureMode::TextWithSpeech,
+                ("r", CaptureMode::TextRaw) => CaptureMode::Text,
+                ("r", _) => CaptureMode::TextRaw,
                 _ => return,
             };
             set_mode_everywhere(next);

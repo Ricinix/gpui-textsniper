@@ -20,8 +20,8 @@ use crate::platform::{
 use crate::settings::{AppSettings, Hotkey};
 use crate::ui;
 
-/// Lets the overlay windows disappear before ScreenCaptureKit grabs the frame.
-const OVERLAY_TEARDOWN_DELAY: Duration = Duration::from_millis(120);
+/// Delay after startup before silently warming up Apple Vision on a background thread.
+const VISION_WARMUP_DELAY: Duration = Duration::from_millis(1500);
 
 pub struct SharedState {
     pub settings: AppSettings,
@@ -100,10 +100,23 @@ pub fn start(cx: &mut App) {
         while let Ok(outcome) = overlay_rx.recv().await {
             if let CaptureOutcome::Selected { rect, mode } = outcome {
                 h.state.lock().unwrap().last_selection = Some(rect);
-                cx.background_executor().timer(OVERLAY_TEARDOWN_DELAY).await;
                 process_selection(rect, mode, &h, cx).await;
             }
         }
+    })
+    .detach();
+
+    let h = handle.clone();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        cx.background_executor().timer(VISION_WARMUP_DELAY).await;
+        let settings = h.settings();
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(err) = platform::warmup_vision(&settings) {
+                    tracing::debug!("Vision warmup failed (ignored): {err:#}");
+                }
+            })
+            .await;
     })
     .detach();
 
@@ -165,6 +178,9 @@ fn dispatch_menu(cmd: MenuCommand, handle: &AppHandle, cx: &mut App) {
         MenuCommand::ToggleKeepLineBreaks => {
             mutate_settings(handle, |s| s.keep_line_breaks = !s.keep_line_breaks)
         }
+        MenuCommand::ToggleLanguageCorrection => mutate_settings(handle, |s| {
+            s.uses_language_correction = !s.uses_language_correction
+        }),
         MenuCommand::ToggleAdditive => {
             mutate_settings(handle, |s| s.additive_clipboard = !s.additive_clipboard)
         }
@@ -265,6 +281,11 @@ fn recognize(
 ) -> anyhow::Result<Recognized> {
     Ok(match mode {
         CaptureMode::Qr => Recognized::Barcodes(platform::recognize_barcodes(image)?),
+        CaptureMode::TextRaw => {
+            let mut raw_settings = settings.clone();
+            raw_settings.uses_language_correction = false;
+            Recognized::Text(platform::recognize_text(image, &raw_settings)?)
+        }
         _ => Recognized::Text(platform::recognize_text(image, settings)?),
     })
 }
@@ -383,11 +404,7 @@ pub fn recognize_image_file(path: PathBuf, handle: &AppHandle, cx: &mut App) {
 
 fn load_image(path: &Path) -> anyhow::Result<CapturedImage> {
     let rgba = image::open(path)?.to_rgba8();
-    Ok(CapturedImage {
-        width: rgba.width(),
-        height: rgba.height(),
-        rgba: rgba.into_raw(),
-    })
+    CapturedImage::from_rgba(rgba.width(), rgba.height(), rgba.as_raw())
 }
 
 pub fn mutate_settings(handle: &AppHandle, f: impl FnOnce(&mut AppSettings)) {

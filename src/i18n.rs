@@ -74,6 +74,10 @@ impl Locale {
         self.pick("Keep Line Breaks", "保留换行")
     }
 
+    pub fn menu_language_correction(self) -> &'static str {
+        self.pick("Language Correction", "语言纠错")
+    }
+
     pub fn menu_additive_clipboard(self) -> &'static str {
         self.pick("Additive Clipboard", "叠加剪贴板")
     }
@@ -286,19 +290,49 @@ impl Locale {
 
     // ── Recognition page ──────────────────────────────────────────────────────
 
+    pub fn language_correction_title(self) -> &'static str {
+        self.pick("Language Correction", "语言纠错")
+    }
+
+    pub fn language_correction_subtitle(self) -> &'static str {
+        self.pick(
+            "Use Vision's lexicon to correct natural prose. Turn off for code, terminal logs, or exact symbols.",
+            "使用 Vision 词典自动纠正自然语言文本；识别代码、终端日志或原始符号时建议关闭。",
+        )
+    }
+
     pub fn auto_detect_language_title(self) -> &'static str {
         self.pick("Automatically Detect Language", "自动检测语言")
     }
 
     pub fn auto_detect_language_subtitle(self) -> &'static str {
         self.pick(
-            "Let Vision pick languages (macOS Ventura+). Disable to force the primary language.",
-            "由 Apple Vision 自动识别语言（macOS Ventura+）。关闭后将强制使用主语言。",
+            "Let Vision detect languages while honoring the priority list below. Disable to strictly lock to the list.",
+            "由 Apple Vision 自动检测语言并参考下方优先级；关闭后将严格限定仅使用下方语言列表。",
         )
     }
 
-    pub fn primary_language_title(self) -> &'static str {
-        self.pick("Primary Language", "主语言")
+    pub fn recognition_languages_title(self) -> &'static str {
+        self.pick("Recognition Languages (Priority Order)", "识别语言优先级")
+    }
+
+    pub fn recognition_languages_subtitle(self) -> &'static str {
+        self.pick(
+            "Click languages below to build an ordered priority list, or use Automatic to follow macOS preferred languages.",
+            "点击下方语言可自定义有序识别优先级，或选择“自动”跟随 macOS 系统首选语言。",
+        )
+    }
+
+    pub fn automatic_system_label(self) -> &'static str {
+        self.pick("Automatic (System Default)", "自动（跟随系统）")
+    }
+
+    pub fn active_priority_auto_prefix(self) -> &'static str {
+        self.pick("Automatic: ", "自动：")
+    }
+
+    pub fn reset_to_automatic_button(self) -> &'static str {
+        self.pick("Reset to Auto", "恢复自动")
     }
 
     pub fn recognition_language_label(self, lang: RecognitionLanguage) -> &'static str {
@@ -309,6 +343,8 @@ impl Locale {
                 RecognitionLanguage::English => "英语",
                 RecognitionLanguage::SimplifiedChinese => "简体中文",
                 RecognitionLanguage::TraditionalChinese => "繁体中文",
+                RecognitionLanguage::CantoneseSimplified => "粤语（简体）",
+                RecognitionLanguage::CantoneseTraditional => "粤语（繁体）",
                 RecognitionLanguage::Japanese => "日语",
                 RecognitionLanguage::Korean => "韩语",
                 RecognitionLanguage::French => "法语",
@@ -328,8 +364,6 @@ impl Locale {
                 RecognitionLanguage::Swedish => "瑞典语",
                 RecognitionLanguage::Danish => "丹麦语",
                 RecognitionLanguage::Norwegian => "挪威语",
-                RecognitionLanguage::Finnish => "芬兰语",
-                RecognitionLanguage::Hindi => "印地语",
                 RecognitionLanguage::Czech => "捷克语",
                 RecognitionLanguage::Romanian => "罗马尼亚语",
                 RecognitionLanguage::Malay => "马来语",
