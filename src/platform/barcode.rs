@@ -1,7 +1,7 @@
 //! QR / barcode detection via Vision `VNDetectBarcodesRequest`.
 
 use anyhow::{Result, anyhow};
-use objc2::AnyThread;
+use objc2::{AnyThread, ClassType};
 use objc2_core_foundation::CFData;
 use objc2_core_graphics::{
     CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo,
@@ -47,16 +47,16 @@ pub fn recognize_barcodes(image: &CapturedImage) -> Result<Vec<String>> {
         )
     };
 
-    let request = VNDetectBarcodesRequest::new();
+    let request = unsafe { VNDetectBarcodesRequest::new() };
     let requests = objc2_foundation::NSArray::from_slice(&[request.as_super().as_super()]);
     handler
         .performRequests_error(&requests)
         .map_err(|e| anyhow!("{}", e.localizedDescription()))?;
 
     let mut payloads = Vec::new();
-    if let Some(results) = request.results() {
+    if let Some(results) = unsafe { request.results() } {
         for obs in results.iter() {
-            if let Some(payload) = obs.payloadStringValue() {
+            if let Some(payload) = unsafe { obs.payloadStringValue() } {
                 let s = payload.to_string();
                 if !s.is_empty() {
                     payloads.push(s);

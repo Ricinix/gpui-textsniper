@@ -6,13 +6,12 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use block2::RcBlock;
 use image::RgbaImage;
-use objc2::runtime::AnyObject;
-use objc2::{AnyThread, ClassType};
+use objc2::AnyThread;
+use objc2::rc::Retained;
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGContext, CGDisplayBounds, CGDisplayCopyDisplayMode,
-    CGDisplayModeGetPixelWidth, CGDisplayModeGetWidth, CGGetActiveDisplayList, CGImage,
-    CGImageAlphaInfo, kCGColorSpaceSRGB,
+    CGDisplayMode, CGError, CGGetActiveDisplayList, CGImage, CGImageAlphaInfo, kCGColorSpaceSRGB,
 };
 use objc2_foundation::{NSArray, NSError};
 use objc2_screen_capture_kit::{
@@ -47,24 +46,20 @@ impl CapturedImage {
 pub fn displays() -> Vec<DisplayInfo> {
     let mut ids = [0u32; 16];
     let mut count = 0u32;
-    unsafe {
-        if CGGetActiveDisplayList(16, ids.as_mut_ptr(), &mut count) != 0 {
-            return Vec::new();
-        }
+    if unsafe { CGGetActiveDisplayList(16, ids.as_mut_ptr(), &mut count) } != CGError::Success {
+        return Vec::new();
     }
     ids[..count as usize]
         .iter()
-        .map(|&id| unsafe {
+        .map(|&id| {
             let b = CGDisplayBounds(id);
-            let mode = CGDisplayCopyDisplayMode(id);
-            let scale = if mode.is_null() {
-                1.0
-            } else {
-                let px = CGDisplayModeGetPixelWidth(mode) as f64;
-                let pt = CGDisplayModeGetWidth(mode).max(1) as f64;
-                // CGDisplayMode is CFType; release via CFRelease pattern if available.
-                // objc2-core-graphics may return retained mode — leak is acceptable for short-lived calls.
-                (px / pt).max(1.0)
+            let scale = match CGDisplayCopyDisplayMode(id) {
+                Some(mode) => {
+                    let px = CGDisplayMode::pixel_width(Some(&mode)) as f64;
+                    let pt = CGDisplayMode::width(Some(&mode)).max(1) as f64;
+                    (px / pt).max(1.0)
+                }
+                None => 1.0,
             };
             DisplayInfo {
                 id,
@@ -117,7 +112,7 @@ pub fn capture_region(selection: SelectionRect) -> Result<CapturedImage> {
                         return Err(anyhow!("{}", err.localizedDescription()));
                     }
                     let content = content.as_ref().context("no shareable content")?;
-                    let displays: RetainedDisplays = content.displays();
+                    let displays = content.displays();
                     let sc_display = find_display(&displays, display.id).ok_or_else(|| {
                         anyhow!("display {} not in shareable content", display.id)
                     })?;
@@ -155,7 +150,7 @@ pub fn capture_region(selection: SelectionRect) -> Result<CapturedImage> {
                     SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
                         &filter,
                         &config,
-                        &img_handler,
+                        Some(&img_handler),
                     );
 
                     img_rx
@@ -173,20 +168,10 @@ pub fn capture_region(selection: SelectionRect) -> Result<CapturedImage> {
         .map_err(|_| anyhow!("shareable content timed out"))?
 }
 
-/// Helper alias — `SCShareableContent::displays` returns NSArray of SCDisplay.
-type RetainedDisplays = objc2::rc::Retained<NSArray<SCDisplay>>;
-
-unsafe fn find_display(
-    displays: &NSArray<SCDisplay>,
-    id: u32,
-) -> Option<objc2::rc::Retained<SCDisplay>> {
-    for display in displays.iter() {
-        // SCDisplay::displayID
-        if display.displayID() == id {
-            return Some(display.retain());
-        }
-    }
-    None
+fn find_display(displays: &NSArray<SCDisplay>, id: u32) -> Option<Retained<SCDisplay>> {
+    displays
+        .iter()
+        .find(|display| unsafe { display.displayID() } == id)
 }
 
 unsafe fn cgimage_to_rgba(source: &CGImage) -> Result<CapturedImage> {
@@ -218,15 +203,9 @@ unsafe fn cgimage_to_rgba(source: &CGImage) -> Result<CapturedImage> {
     CGContext::draw_image(Some(&context), bounds, Some(source));
     drop(context);
 
-    // Premultiplied → straight-ish is fine for OCR; swap BGRA if needed.
-    // PremultipliedLast on little-endian often yields RGBA byte order already.
     Ok(CapturedImage {
         width: width as u32,
         height: height as u32,
         rgba: bytes,
     })
 }
-
-// Silence unused import warnings when feature gates differ.
-#[allow(dead_code)]
-fn _touch_anyobject(_: &AnyObject) {}

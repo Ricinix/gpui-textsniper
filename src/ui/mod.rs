@@ -2,4 +2,4 @@
 
 mod settings_window;
 
-pub use settings_window::{HudRequest, open_settings};
+pub use settings_window::open_settings;

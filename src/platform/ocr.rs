@@ -1,7 +1,7 @@
 //! On-device OCR via Apple's Vision `VNRecognizeTextRequest`.
 
 use anyhow::{Context, Result, anyhow};
-use objc2::AnyThread;
+use objc2::{AnyThread, ClassType};
 use objc2_core_foundation::CFData;
 use objc2_core_graphics::{
     CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo,
@@ -56,7 +56,6 @@ pub fn recognize_text(image: &CapturedImage, settings: &AppSettings) -> Result<V
     let auto =
         settings.auto_detect_language || settings.recognition_language == RecognitionLanguage::Auto;
     if auto {
-        // Available on macOS Ventura+; older systems ignore / no-op safely when unavailable.
         request.setAutomaticallyDetectsLanguage(true);
     } else {
         let ids = settings.recognition_language.vision_ids();
@@ -64,9 +63,7 @@ pub fn recognize_text(image: &CapturedImage, settings: &AppSettings) -> Result<V
             let ns: Vec<_> = ids.iter().map(|s| NSString::from_str(s)).collect();
             let refs: Vec<&NSString> = ns.iter().map(|s| s.as_ref()).collect();
             let arr = NSArray::from_slice(&refs);
-            request
-                .setRecognitionLanguages(&arr)
-                .map_err(|e| anyhow!("{}", e.localizedDescription()))?;
+            request.setRecognitionLanguages(&arr);
         }
     }
 
@@ -79,17 +76,6 @@ pub fn recognize_text(image: &CapturedImage, settings: &AppSettings) -> Result<V
         let refs: Vec<&NSString> = words.iter().map(|s| s.as_ref()).collect();
         let arr = NSArray::from_slice(&refs);
         request.setCustomWords(&arr);
-    }
-
-    // Prefer vertical text when CJK is primary.
-    match settings.recognition_language {
-        RecognitionLanguage::SimplifiedChinese
-        | RecognitionLanguage::TraditionalChinese
-        | RecognitionLanguage::Japanese
-        | RecognitionLanguage::Korean => {
-            request.setPreferBackgroundProcessing(false);
-        }
-        _ => {}
     }
 
     let requests = NSArray::from_slice(&[request.as_super().as_super()]);

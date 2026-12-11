@@ -20,13 +20,3 @@ pub fn clear_clipboard() {
     let pb = NSPasteboard::generalPasteboard();
     pb.clearContents();
 }
-
-/// Append text for Additive Clipboard mode.
-pub fn append_clipboard(text: &str) {
-    let existing = read_clipboard().unwrap_or_default();
-    if existing.is_empty() {
-        write_clipboard(text);
-    } else {
-        write_clipboard(&format!("{existing}\n{text}"));
-    }
-}

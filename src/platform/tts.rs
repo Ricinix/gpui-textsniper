@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 
+use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2_avf_audio::{
     AVSpeechBoundary, AVSpeechSynthesisVoice, AVSpeechSynthesizer, AVSpeechUtterance,
@@ -15,7 +16,7 @@ thread_local! {
 fn synthesizer() -> Retained<AVSpeechSynthesizer> {
     SYNTH.with(|s| {
         s.borrow_mut()
-            .get_or_insert_with(AVSpeechSynthesizer::new)
+            .get_or_insert_with(|| unsafe { AVSpeechSynthesizer::new() })
             .clone()
     })
 }
@@ -25,22 +26,27 @@ pub fn speak(text: &str, rate: f32) {
         return;
     }
     let synth = synthesizer();
-    synth.stopSpeakingAtBoundary(AVSpeechBoundary::Immediate);
+    unsafe {
+        synth.stopSpeakingAtBoundary(AVSpeechBoundary::Immediate);
 
-    let utterance =
-        AVSpeechUtterance::initWithString(AVSpeechUtterance::alloc(), &NSString::from_str(text));
-    // Map 0.0–1.0 UI rate onto a comfortable utterance rate band.
-    utterance.setRate(rate.clamp(0.0, 1.0) * 0.5 + 0.25);
-    if let Some(voice) = AVSpeechSynthesisVoice::voiceWithLanguage(&NSString::from_str("en-US")) {
-        utterance.setVoice(Some(&voice));
+        let utterance = AVSpeechUtterance::initWithString(
+            AVSpeechUtterance::alloc(),
+            &NSString::from_str(text),
+        );
+        // Map the 0.0–1.0 UI rate onto a comfortable utterance rate band.
+        utterance.setRate(rate.clamp(0.0, 1.0) * 0.5 + 0.25);
+        // `nil` language selects the user's current system voice.
+        utterance.setVoice(AVSpeechSynthesisVoice::voiceWithLanguage(None).as_deref());
+        synth.speakUtterance(&utterance);
     }
-    synth.speakUtterance(&utterance);
 }
 
 pub fn stop_speaking() {
     SYNTH.with(|s| {
         if let Some(synth) = s.borrow().as_ref() {
-            synth.stopSpeakingAtBoundary(AVSpeechBoundary::Immediate);
+            unsafe {
+                synth.stopSpeakingAtBoundary(AVSpeechBoundary::Immediate);
+            }
         }
     });
 }

@@ -37,6 +37,8 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSApplication",
     "NSBezierPath",
+    "NSButton",
+    "NSCell",
     "NSColor",
     "NSControl",
     "NSCursor",
@@ -56,6 +58,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSStatusBar",
     "NSStatusBarButton",
     "NSStatusItem",
+    "NSText",
     "NSTextField",
     "NSTrackingArea",
     "NSView",
@@ -79,6 +82,8 @@ objc2-core-graphics = { version = "0.3", default-features = false, features = [
     "CGImage",
     "CGColorSpace",
     "CGBitmapContext",
+    "CGDataProvider",
+    "CGError",
     "CGDirectDisplay",
     "libc",
     "std",
@@ -113,6 +118,12 @@ objc2-screen-capture-kit = { version = "0.3", default-features = false, features
     "objc2-core-foundation",
     "objc2-core-graphics",
     "objc2-core-media",
+    "std",
+] }
+objc2-service-management = { version = "0.3", default-features = false, features = [
+    "SMAppService",
+    "objc2",
+    "objc2-foundation",
     "std",
 ] }
 objc2-vision = { version = "0.3", default-features = false, features = [

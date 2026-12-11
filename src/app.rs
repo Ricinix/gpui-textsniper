@@ -1,20 +1,26 @@
 //! Application orchestration: status item, hotkeys, capture → OCR → clipboard.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use futures::StreamExt;
-use gpui::{App, AppContext, AsyncApp, Global};
+use gpui::{App, AsyncApp, Global};
 use objc2::MainThreadMarker;
-use objc2_app_kit::NSOpenPanel;
-use objc2_foundation::{NSArray, NSString, NSURL};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSModalResponseOK, NSOpenPanel, NSWorkspace,
+};
+use objc2_foundation::{NSString, NSURL};
 
 use crate::history::{CaptureKind, History};
 use crate::platform::{
-    self, CaptureMode, CaptureOutcome, HotkeyAction, MenuCommand, OverlaySession, SelectionRect,
+    self, CaptureMode, CaptureOutcome, CapturedImage, HotkeyAction, MenuCommand, OverlaySession,
+    SelectionRect,
 };
 use crate::settings::{AppSettings, Hotkey};
 use crate::ui;
+
+/// Lets the overlay windows disappear before ScreenCaptureKit grabs the frame.
+const OVERLAY_TEARDOWN_DELAY: Duration = Duration::from_millis(120);
 
 pub struct SharedState {
     pub settings: AppSettings,
@@ -23,157 +29,147 @@ pub struct SharedState {
     pub additive_buffer: String,
 }
 
-impl SharedState {
-    fn new() -> Self {
-        Self {
+#[derive(Clone)]
+pub struct AppHandle {
+    pub state: Arc<Mutex<SharedState>>,
+    overlay_tx: async_channel::Sender<CaptureOutcome>,
+}
+
+impl Global for AppHandle {}
+
+impl AppHandle {
+    fn settings(&self) -> AppSettings {
+        self.state.lock().unwrap().settings.clone()
+    }
+}
+
+pub fn start(cx: &mut App) {
+    let mtm = MainThreadMarker::new().expect("GPUI runs on the main thread");
+    // Menu-bar only, also when launched as a bare binary without Info.plist.
+    NSApplication::sharedApplication(mtm)
+        .setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+
+    let (overlay_tx, overlay_rx) = async_channel::unbounded();
+    let handle = AppHandle {
+        state: Arc::new(Mutex::new(SharedState {
             settings: AppSettings::load(),
             history: History::load(),
             last_selection: None,
             additive_buffer: String::new(),
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct AppHandle(pub Arc<Mutex<SharedState>>);
-
-impl Global for AppHandle {}
-
-pub fn start(cx: &mut App) {
-    let handle = AppHandle(Arc::new(Mutex::new(SharedState::new())));
+        })),
+        overlay_tx,
+    };
     cx.set_global(handle.clone());
 
     let (menu_rx, hotkey_rx) = {
-        let st = handle.0.lock().unwrap();
+        let st = handle.state.lock().unwrap();
         let menu_rx = platform::StatusItem::install(&st.settings, &st.history.entries);
         let hub = platform::HotkeyHub::install();
-        rebind_hotkeys(&hub, &handle);
+        register_hotkeys(&st.settings);
         (menu_rx, hub.rx)
     };
 
-    let h1 = handle.clone();
+    if !platform::has_screen_recording() {
+        // Triggers the one-time system prompt so the app appears in System Settings.
+        platform::request_screen_recording();
+    }
+
+    let h = handle.clone();
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let mut menu_rx = menu_rx;
-        while let Some(cmd) = menu_rx.next().await {
-            let _ = cx.update(|cx| dispatch_menu(cmd, &h1, cx));
+        while let Ok(cmd) = menu_rx.recv().await {
+            cx.update(|cx| dispatch_menu(cmd, &h, cx));
         }
     })
     .detach();
 
-    let h2 = handle.clone();
+    let h = handle.clone();
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let mut hotkey_rx = hotkey_rx;
-        while let Some(action) = hotkey_rx.next().await {
-            let _ = cx.update(|cx| dispatch_hotkey(action, &h2, cx));
+        while let Ok(action) = hotkey_rx.recv().await {
+            cx.update(|cx| dispatch_hotkey(action, &h, cx));
         }
     })
     .detach();
 
-    let h3 = handle.clone();
+    let h = handle.clone();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        while let Ok(outcome) = overlay_rx.recv().await {
+            if let CaptureOutcome::Selected { rect, mode } = outcome {
+                h.state.lock().unwrap().last_selection = Some(rect);
+                cx.background_executor().timer(OVERLAY_TEARDOWN_DELAY).await;
+                process_selection(rect, mode, &h, cx).await;
+            }
+        }
+    })
+    .detach();
+
+    let h = handle.clone();
     cx.spawn(async move |cx: &mut AsyncApp| {
         loop {
             cx.background_executor()
-                .timer(std::time::Duration::from_millis(200))
+                .timer(Duration::from_millis(200))
                 .await;
-            let _ = cx.update(|_cx| {
+            cx.update(|_| {
                 platform::notification::tick_hud();
-                maybe_clear_additive_on_paste(&h3);
+                maybe_clear_additive_on_paste(&h);
             });
         }
     })
     .detach();
 }
 
-pub fn rebind_hotkeys_from_settings(cx: &App) {
-    // Hotkeys are registered at startup; settings UI can call platform::hotkeys::register.
-    let handle = cx.global::<AppHandle>().clone();
-    let hub = platform::HotkeyHub {
-        rx: {
-            // Receiver already consumed — register via free function.
-            let (_tx, rx) = async_channel::unbounded();
-            rx
-        },
-    };
-    let _ = hub;
-    let st = handle.0.lock().unwrap();
-    let bindings = collect_bindings(&st.settings);
-    let failed = platform::hotkeys::register(&bindings);
-    if !failed.is_empty() {
-        tracing::warn!("failed to register hotkeys: {failed:?}");
-    }
-}
-
-fn rebind_hotkeys(hub: &platform::HotkeyHub, handle: &AppHandle) {
-    let st = handle.0.lock().unwrap();
-    let bindings = collect_bindings(&st.settings);
-    let failed = hub.register(&bindings);
+pub fn register_hotkeys(settings: &AppSettings) {
+    let failed = platform::hotkeys::register(&collect_bindings(settings));
     if !failed.is_empty() {
         tracing::warn!("failed to register hotkeys: {failed:?}");
     }
 }
 
 fn collect_bindings(settings: &AppSettings) -> Vec<(HotkeyAction, Hotkey)> {
-    let mut bindings: Vec<(HotkeyAction, Hotkey)> = vec![(
-        HotkeyAction::CaptureText,
-        settings.hotkeys.capture_text.clone(),
-    )];
     let h = &settings.hotkeys;
-    if let Some(k) = &h.capture_with_line_breaks {
-        bindings.push((HotkeyAction::CaptureWithLineBreaks, k.clone()));
-    }
-    if let Some(k) = &h.capture_without_line_breaks {
-        bindings.push((HotkeyAction::CaptureWithoutLineBreaks, k.clone()));
-    }
-    if let Some(k) = &h.capture_previous {
-        bindings.push((HotkeyAction::CapturePrevious, k.clone()));
-    }
-    if let Some(k) = &h.capture_qr {
-        bindings.push((HotkeyAction::CaptureQr, k.clone()));
-    }
-    if let Some(k) = &h.capture_with_speech {
-        bindings.push((HotkeyAction::CaptureWithSpeech, k.clone()));
-    }
-    if let Some(k) = &h.toggle_additive {
-        bindings.push((HotkeyAction::ToggleAdditive, k.clone()));
-    }
-    if let Some(k) = &h.clear_additive {
-        bindings.push((HotkeyAction::ClearAdditive, k.clone()));
-    }
-    if let Some(k) = &h.stop_speaking {
-        bindings.push((HotkeyAction::StopSpeaking, k.clone()));
-    }
-    bindings
+    let optional = [
+        (
+            HotkeyAction::CaptureWithLineBreaks,
+            &h.capture_with_line_breaks,
+        ),
+        (
+            HotkeyAction::CaptureWithoutLineBreaks,
+            &h.capture_without_line_breaks,
+        ),
+        (HotkeyAction::CapturePrevious, &h.capture_previous),
+        (HotkeyAction::CaptureQr, &h.capture_qr),
+        (HotkeyAction::CaptureWithSpeech, &h.capture_with_speech),
+        (HotkeyAction::ToggleAdditive, &h.toggle_additive),
+        (HotkeyAction::ClearAdditive, &h.clear_additive),
+        (HotkeyAction::StopSpeaking, &h.stop_speaking),
+    ];
+    std::iter::once((HotkeyAction::CaptureText, h.capture_text.clone()))
+        .chain(
+            optional
+                .into_iter()
+                .filter_map(|(action, key)| key.clone().map(|k| (action, k))),
+        )
+        .collect()
 }
 
 fn dispatch_menu(cmd: MenuCommand, handle: &AppHandle, cx: &mut App) {
     match cmd {
-        MenuCommand::CaptureText => begin_capture(CaptureMode::Text, handle, cx),
-        MenuCommand::CaptureQr => begin_capture(CaptureMode::Qr, handle, cx),
+        MenuCommand::CaptureText => begin_capture(CaptureMode::Text, handle),
+        MenuCommand::CaptureQr => begin_capture(CaptureMode::Qr, handle),
         MenuCommand::CapturePrevious => capture_previous(handle, cx),
-        MenuCommand::OpenImage => open_image_file(handle),
+        MenuCommand::OpenImage => open_image_file(handle, cx),
         MenuCommand::ToggleKeepLineBreaks => {
-            mutate_settings(handle, |s| s.keep_line_breaks = !s.keep_line_breaks);
-            refresh_menu(handle);
+            mutate_settings(handle, |s| s.keep_line_breaks = !s.keep_line_breaks)
         }
         MenuCommand::ToggleAdditive => {
-            mutate_settings(handle, |s| s.additive_clipboard = !s.additive_clipboard);
-            refresh_menu(handle);
+            mutate_settings(handle, |s| s.additive_clipboard = !s.additive_clipboard)
         }
         MenuCommand::ToggleSpeech => {
-            mutate_settings(handle, |s| s.text_to_speech = !s.text_to_speech);
-            refresh_menu(handle);
+            mutate_settings(handle, |s| s.text_to_speech = !s.text_to_speech)
         }
-        MenuCommand::ToggleSound => {
-            mutate_settings(handle, |s| s.play_sound = !s.play_sound);
-            refresh_menu(handle);
-        }
-        MenuCommand::ClearAdditive => {
-            let mut st = handle.0.lock().unwrap();
-            st.additive_buffer.clear();
-            platform::clear_clipboard();
-        }
+        MenuCommand::ToggleSound => mutate_settings(handle, |s| s.play_sound = !s.play_sound),
+        MenuCommand::ClearAdditive => clear_additive(handle),
         MenuCommand::CopyRecent(id) => {
-            let st = handle.0.lock().unwrap();
+            let st = handle.state.lock().unwrap();
             if let Some(entry) = st.history.entries.iter().find(|e| e.id == id) {
                 platform::write_clipboard(&entry.text);
                 if st.settings.show_notification {
@@ -182,158 +178,144 @@ fn dispatch_menu(cmd: MenuCommand, handle: &AppHandle, cx: &mut App) {
             }
         }
         MenuCommand::ClearHistory => {
-            {
-                let mut st = handle.0.lock().unwrap();
-                st.history.clear();
-            }
+            handle.state.lock().unwrap().history.clear();
             refresh_menu(handle);
         }
         MenuCommand::OpenSettings => ui::open_settings(cx),
-        MenuCommand::OpenScreenRecordingSettings => {
-            platform::open_screen_recording_settings();
-        }
+        MenuCommand::OpenScreenRecordingSettings => platform::open_screen_recording_settings(),
         MenuCommand::Quit => cx.quit(),
     }
 }
 
 fn dispatch_hotkey(action: HotkeyAction, handle: &AppHandle, cx: &mut App) {
     match action {
-        HotkeyAction::CaptureText => begin_capture(CaptureMode::Text, handle, cx),
-        HotkeyAction::CaptureWithLineBreaks => {
-            begin_capture(CaptureMode::TextKeepBreaks, handle, cx)
-        }
-        HotkeyAction::CaptureWithoutLineBreaks => {
-            begin_capture(CaptureMode::TextJoinLines, handle, cx)
-        }
+        HotkeyAction::CaptureText => begin_capture(CaptureMode::Text, handle),
+        HotkeyAction::CaptureWithLineBreaks => begin_capture(CaptureMode::TextKeepBreaks, handle),
+        HotkeyAction::CaptureWithoutLineBreaks => begin_capture(CaptureMode::TextJoinLines, handle),
         HotkeyAction::CapturePrevious => capture_previous(handle, cx),
-        HotkeyAction::CaptureQr => begin_capture(CaptureMode::Qr, handle, cx),
-        HotkeyAction::CaptureWithSpeech => begin_capture(CaptureMode::TextWithSpeech, handle, cx),
+        HotkeyAction::CaptureQr => begin_capture(CaptureMode::Qr, handle),
+        HotkeyAction::CaptureWithSpeech => begin_capture(CaptureMode::TextWithSpeech, handle),
         HotkeyAction::ToggleAdditive => {
-            mutate_settings(handle, |s| s.additive_clipboard = !s.additive_clipboard);
-            refresh_menu(handle);
+            mutate_settings(handle, |s| s.additive_clipboard = !s.additive_clipboard)
         }
-        HotkeyAction::ClearAdditive => {
-            let mut st = handle.0.lock().unwrap();
-            st.additive_buffer.clear();
-            platform::clear_clipboard();
-        }
+        HotkeyAction::ClearAdditive => clear_additive(handle),
         HotkeyAction::StopSpeaking => platform::stop_speaking(),
     }
 }
 
-fn begin_capture(mode: CaptureMode, handle: &AppHandle, _cx: &mut App) {
+fn clear_additive(handle: &AppHandle) {
+    handle.state.lock().unwrap().additive_buffer.clear();
+    platform::clear_clipboard();
+}
+
+fn begin_capture(mode: CaptureMode, handle: &AppHandle) {
     if let Err(err) = platform::ensure_screen_recording() {
-        platform::show_hud("Screen Recording permission required");
         tracing::error!("{err}");
+        platform::show_hud("Screen Recording permission required");
         platform::open_screen_recording_settings();
         return;
     }
-
-    let outcome = OverlaySession::run(mode);
-    match outcome {
-        CaptureOutcome::Cancelled => {}
-        CaptureOutcome::Selected { rect, mode } => {
-            {
-                let mut st = handle.0.lock().unwrap();
-                st.last_selection = Some(rect);
-            }
-            process_selection(rect, mode, handle);
-        }
-    }
+    OverlaySession::begin(mode, handle.overlay_tx.clone());
 }
 
-fn capture_previous(handle: &AppHandle, _cx: &mut App) {
-    let rect = handle.0.lock().unwrap().last_selection;
-    if let Some(rect) = rect {
-        process_selection(rect, CaptureMode::Text, handle);
-    } else {
+fn capture_previous(handle: &AppHandle, cx: &mut App) {
+    let Some(rect) = handle.state.lock().unwrap().last_selection else {
         platform::show_hud("No previous selection");
-    }
+        return;
+    };
+    let h = handle.clone();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        process_selection(rect, CaptureMode::Text, &h, cx).await;
+    })
+    .detach();
 }
 
-fn process_selection(rect: SelectionRect, mode: CaptureMode, handle: &AppHandle) {
-    let image = match platform::capture_region(rect) {
-        Ok(img) => img,
-        Err(err) => {
-            tracing::error!("capture failed: {err:#}");
-            platform::show_hud("Capture failed");
-            return;
+enum Recognized {
+    Text(Vec<String>),
+    Barcodes(Vec<String>),
+}
+
+async fn process_selection(
+    rect: SelectionRect,
+    mode: CaptureMode,
+    handle: &AppHandle,
+    cx: &mut AsyncApp,
+) {
+    let settings = handle.settings();
+    let result = cx
+        .background_executor()
+        .spawn(async move {
+            let image = platform::capture_region(rect)?;
+            recognize(&image, mode, &settings)
+        })
+        .await;
+    cx.update(|_| deliver(result, mode, handle));
+}
+
+fn recognize(
+    image: &CapturedImage,
+    mode: CaptureMode,
+    settings: &AppSettings,
+) -> anyhow::Result<Recognized> {
+    Ok(match mode {
+        CaptureMode::Qr => Recognized::Barcodes(platform::recognize_barcodes(image)?),
+        _ => Recognized::Text(platform::recognize_text(image, settings)?),
+    })
+}
+
+fn deliver(result: anyhow::Result<Recognized>, mode: CaptureMode, handle: &AppHandle) {
+    let mut settings = handle.settings();
+    match mode {
+        CaptureMode::TextKeepBreaks => settings.keep_line_breaks = true,
+        CaptureMode::TextJoinLines => settings.keep_line_breaks = false,
+        _ => {}
+    }
+    match result {
+        Ok(Recognized::Text(lines)) if !lines.is_empty() => finish_with_text(
+            &settings.format_text(&lines),
+            CaptureKind::Text,
+            mode,
+            handle,
+        ),
+        Ok(Recognized::Text(_)) => platform::show_hud("No text found"),
+        Ok(Recognized::Barcodes(codes)) if !codes.is_empty() => {
+            finish_with_text(&codes.join("\n"), CaptureKind::Barcode, mode, handle)
         }
-    };
-
-    let settings = handle.0.lock().unwrap().settings.clone();
-    let (text, kind) = match mode {
-        CaptureMode::Qr => match platform::recognize_barcodes(&image) {
-            Ok(codes) if !codes.is_empty() => (codes.join("\n"), CaptureKind::Barcode),
-            Ok(_) => {
-                platform::show_hud("No barcode found");
-                return;
-            }
-            Err(err) => {
-                tracing::error!("barcode failed: {err:#}");
-                platform::show_hud("Barcode recognition failed");
-                return;
-            }
-        },
-        _ => match platform::recognize_text(&image, &settings) {
-            Ok(lines) if !lines.is_empty() => {
-                let mut s = settings.clone();
-                match mode {
-                    CaptureMode::TextKeepBreaks => s.keep_line_breaks = true,
-                    CaptureMode::TextJoinLines => s.keep_line_breaks = false,
-                    _ => {}
-                }
-                (s.format_text(&lines), CaptureKind::Text)
-            }
-            Ok(_) => {
-                platform::show_hud("No text found");
-                return;
-            }
-            Err(err) => {
-                tracing::error!("OCR failed: {err:#}");
-                platform::show_hud("Text recognition failed");
-                return;
-            }
-        },
-    };
-
-    finish_with_text(&text, kind, mode, handle);
+        Ok(Recognized::Barcodes(_)) => platform::show_hud("No QR code or barcode found"),
+        Err(err) => {
+            tracing::error!("capture/recognition failed: {err:#}");
+            platform::show_hud("Recognition failed");
+        }
+    }
 }
 
 fn finish_with_text(text: &str, kind: CaptureKind, mode: CaptureMode, handle: &AppHandle) {
-    let mut st = handle.0.lock().unwrap();
-    if st.settings.additive_clipboard {
-        if st.additive_buffer.is_empty() {
-            st.additive_buffer = text.to_string();
-        } else {
-            st.additive_buffer.push('\n');
+    let settings = {
+        let mut st = handle.state.lock().unwrap();
+        if st.settings.additive_clipboard {
+            if !st.additive_buffer.is_empty() {
+                st.additive_buffer.push('\n');
+            }
             st.additive_buffer.push_str(text);
+            platform::write_clipboard(&st.additive_buffer);
+        } else {
+            platform::write_clipboard(text);
         }
-        platform::write_clipboard(&st.additive_buffer);
-    } else {
-        platform::write_clipboard(text);
-    }
+        let limit = st.settings.recent_limit;
+        st.history.push(text.to_string(), kind, limit);
+        st.settings.clone()
+    };
 
-    st.history
-        .push(text.to_string(), kind, st.settings.recent_limit);
-
-    let speak = st.settings.text_to_speech || matches!(mode, CaptureMode::TextWithSpeech);
-    let rate = st.settings.speech_rate;
-    let sound = st.settings.play_sound;
-    let notify = st.settings.show_notification;
-    let auto_open = st.settings.auto_open_links;
-    drop(st);
-
-    if sound {
+    if settings.play_sound {
         platform::play_success_sound();
     }
-    if notify {
+    if settings.show_notification {
         platform::show_hud("Copied to Clipboard");
     }
-    if speak {
-        platform::speak(text, rate);
+    if settings.text_to_speech || mode == CaptureMode::TextWithSpeech {
+        platform::speak(text, settings.speech_rate);
     }
-    if auto_open {
+    if settings.auto_open_links {
         open_links_in_text(text);
     }
     refresh_menu(handle);
@@ -341,92 +323,93 @@ fn finish_with_text(text: &str, kind: CaptureKind, mode: CaptureMode, handle: &A
 
 fn open_links_in_text(text: &str) {
     for token in text.split_whitespace() {
-        let t = token.trim_matches(|c: char| "()[]{},.;".contains(c));
-        if t.starts_with("http://") || t.starts_with("https://") {
-            if let Some(url) = NSURL::URLWithString(&NSString::from_str(t)) {
-                let _ = objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&url);
-            }
+        let t = token.trim_matches(|c: char| "()[]{}<>,.;\"'".contains(c));
+        if (t.starts_with("http://") || t.starts_with("https://"))
+            && let Some(url) = NSURL::URLWithString(&NSString::from_str(t))
+        {
+            NSWorkspace::sharedWorkspace().openURL(&url);
         }
     }
 }
 
-fn open_image_file(handle: &AppHandle) {
+fn open_image_file(handle: &AppHandle, cx: &mut App) {
     let mtm = MainThreadMarker::new().expect("main thread");
-    let panel = unsafe { NSOpenPanel::new(mtm) };
+    let panel = NSOpenPanel::openPanel(mtm);
     panel.setCanChooseFiles(true);
     panel.setCanChooseDirectories(false);
     panel.setAllowsMultipleSelection(false);
-    let _ = NSArray::<NSURL>::from_slice(&[]);
     panel.setMessage(Some(&NSString::from_str("Choose an image to recognize")));
-    if panel.runModal() != objc2_app_kit::NSModalResponseOK {
+    #[allow(deprecated)]
+    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    if panel.runModal() != NSModalResponseOK {
         return;
     }
-    let Some(url) = panel.URLs().firstObject() else {
+    let Some(path) = panel
+        .URLs()
+        .firstObject()
+        .and_then(|url| url.path())
+        .map(|p| PathBuf::from(p.to_string()))
+    else {
         return;
     };
-    let Some(path) = url.path() else {
-        return;
-    };
-    let path = PathBuf::from(path.to_string());
-    recognize_image_file(&path, handle);
+    recognize_image_file(path, handle, cx);
 }
 
-fn recognize_image_file(path: &PathBuf, handle: &AppHandle) {
-    let dyn_img = match image::open(path) {
-        Ok(i) => i,
-        Err(err) => {
-            platform::show_hud("Could not open image");
-            tracing::error!("{err}");
-            return;
-        }
-    };
-    let rgba = dyn_img.to_rgba8();
-    let captured = platform::CapturedImage {
+pub fn recognize_image_file(path: PathBuf, handle: &AppHandle, cx: &mut App) {
+    let h = handle.clone();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let settings = h.settings();
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                let image = load_image(&path)?;
+                recognize(&image, CaptureMode::Text, &settings)
+            })
+            .await;
+        cx.update(|_| deliver(result, CaptureMode::Text, &h));
+    })
+    .detach();
+}
+
+fn load_image(path: &Path) -> anyhow::Result<CapturedImage> {
+    let rgba = image::open(path)?.to_rgba8();
+    Ok(CapturedImage {
         width: rgba.width(),
         height: rgba.height(),
         rgba: rgba.into_raw(),
-    };
-    let settings = handle.0.lock().unwrap().settings.clone();
-    match platform::recognize_text(&captured, &settings) {
-        Ok(lines) if !lines.is_empty() => {
-            let text = settings.format_text(&lines);
-            finish_with_text(&text, CaptureKind::Text, CaptureMode::Text, handle);
-        }
-        Ok(_) => platform::show_hud("No text found"),
-        Err(err) => {
-            tracing::error!("{err:#}");
-            platform::show_hud("Text recognition failed");
-        }
-    }
+    })
 }
 
 pub fn mutate_settings(handle: &AppHandle, f: impl FnOnce(&mut AppSettings)) {
-    let mut st = handle.0.lock().unwrap();
-    f(&mut st.settings);
-    if let Err(err) = st.settings.save() {
-        tracing::error!("save settings: {err:#}");
+    let (before, after) = {
+        let mut st = handle.state.lock().unwrap();
+        let before = st.settings.clone();
+        f(&mut st.settings);
+        if let Err(err) = st.settings.save() {
+            tracing::error!("save settings: {err:#}");
+        }
+        (before, st.settings.clone())
+    };
+    if before.launch_at_login != after.launch_at_login {
+        platform::set_launch_at_login(after.launch_at_login);
     }
-    let launch = st.settings.launch_at_login;
-    drop(st);
-    platform::set_launch_at_login(launch);
+    refresh_menu(handle);
 }
 
 fn refresh_menu(handle: &AppHandle) {
-    let st = handle.0.lock().unwrap();
+    let st = handle.state.lock().unwrap();
     platform::StatusItem::refresh(&st.settings, &st.history.entries);
 }
 
 fn maybe_clear_additive_on_paste(handle: &AppHandle) {
-    let mut st = handle.0.lock().unwrap();
-    if !st.settings.clear_additive_on_paste || !st.settings.additive_clipboard {
+    let mut st = handle.state.lock().unwrap();
+    if !st.settings.clear_additive_on_paste
+        || !st.settings.additive_clipboard
+        || st.additive_buffer.is_empty()
+    {
         return;
     }
-    if st.additive_buffer.is_empty() {
-        return;
-    }
-    if let Some(current) = platform::read_clipboard() {
-        if current != st.additive_buffer {
-            st.additive_buffer.clear();
-        }
+    if platform::read_clipboard().is_some_and(|current| current != st.additive_buffer) {
+        st.additive_buffer.clear();
     }
 }

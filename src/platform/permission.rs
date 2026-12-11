@@ -1,7 +1,7 @@
 //! Screen Recording permission helpers.
 
 use objc2_app_kit::NSWorkspace;
-use objc2_foundation::{NSArray, NSString};
+use objc2_foundation::{NSString, NSURL};
 
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
@@ -9,34 +9,30 @@ unsafe extern "C" {
     fn CGRequestScreenCaptureAccess() -> bool;
 }
 
+const SCREEN_RECORDING_PANE: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+
 pub fn has_screen_recording() -> bool {
     unsafe { CGPreflightScreenCaptureAccess() }
 }
 
+/// Shows the system prompt the first time; afterwards it only reports the state.
 pub fn request_screen_recording() -> bool {
     unsafe { CGRequestScreenCaptureAccess() }
 }
 
 pub fn open_screen_recording_settings() {
-    // Prefer the deep link into Privacy → Screen Recording.
-    let url = NSString::from_str(
-        "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
-    );
-    unsafe {
-        let workspace = NSWorkspace::sharedWorkspace();
-        let _ = workspace.openURL(&objc2_foundation::NSURL::URLWithString(&url).unwrap());
+    if let Some(url) = NSURL::URLWithString(&NSString::from_str(SCREEN_RECORDING_PANE)) {
+        NSWorkspace::sharedWorkspace().openURL(&url);
     }
 }
 
 pub fn ensure_screen_recording() -> Result<(), PermissionError> {
-    if has_screen_recording() {
-        return Ok(());
+    if has_screen_recording() || request_screen_recording() {
+        Ok(())
+    } else {
+        Err(PermissionError::Denied)
     }
-    let granted = request_screen_recording();
-    if granted || has_screen_recording() {
-        return Ok(());
-    }
-    Err(PermissionError::Denied)
 }
 
 #[derive(Debug)]
@@ -49,16 +45,10 @@ impl std::fmt::Display for PermissionError {
         match self {
             Self::Denied => write!(
                 f,
-                "Screen Recording permission is required. Enable GPUI TextSniper in System Settings → Privacy & Security → Screen Recording."
+                "Screen Recording permission is required. Enable GPUI TextSniper in System Settings → Privacy & Security → Screen Recording, then relaunch the app."
             ),
         }
     }
 }
 
 impl std::error::Error for PermissionError {}
-
-/// Keep a silent reference so the linker does not strip AppKit.
-#[allow(dead_code)]
-fn _keep_nsarray() {
-    let _: &NSArray<NSString> = &NSArray::from_slice(&[]);
-}
