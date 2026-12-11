@@ -1,0 +1,139 @@
+[package]
+name = "gpui-textsniper"
+version = "0.1.0"
+edition = "2024"
+description = "A macOS menu-bar OCR app inspired by TextSniper, built with Rust and GPUI"
+license = "MIT"
+repository = "https://github.com/Ricinix/gpui-textsniper"
+readme = "README.md"
+keywords = ["ocr", "macos", "gpui", "vision", "screencapture"]
+categories = ["gui", "multimedia"]
+publish = false
+
+[[bin]]
+name = "gpui-textsniper"
+path = "src/main.rs"
+
+[lib]
+name = "gpui_textsniper"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1"
+directories = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+tracing = "0.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+async-channel = "2"
+block2 = "0.6"
+futures = "0.3"
+gpui = "0.3"
+gpui_platform = { version = "0.3", default-features = false, features = ["font-kit"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "tiff", "webp"] }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "NSApplication",
+    "NSBezierPath",
+    "NSColor",
+    "NSControl",
+    "NSCursor",
+    "NSEvent",
+    "NSFont",
+    "NSGraphics",
+    "NSImage",
+    "NSMenu",
+    "NSMenuItem",
+    "NSOpenPanel",
+    "NSPanel",
+    "NSPasteboard",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSSound",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSTextField",
+    "NSTrackingArea",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-quartz-core",
+    "std",
+] }
+objc2-avf-audio = { version = "0.3", default-features = false, features = [
+    "AVSpeechSynthesis",
+    "std",
+] }
+objc2-core-foundation = "0.3"
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "CGDisplayConfiguration",
+    "CGEvent",
+    "CGGeometry",
+    "CGImage",
+    "CGColorSpace",
+    "CGBitmapContext",
+    "CGDirectDisplay",
+    "libc",
+    "std",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "NSArray",
+    "NSData",
+    "NSDate",
+    "NSDictionary",
+    "NSError",
+    "NSGeometry",
+    "NSNotification",
+    "NSProcessInfo",
+    "NSRunLoop",
+    "NSString",
+    "NSURL",
+    "NSThread",
+    "NSValue",
+    "std",
+] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = [
+    "CALayer",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "std",
+] }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = [
+    "SCScreenshotManager",
+    "SCShareableContent",
+    "SCStream",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-core-media",
+    "std",
+] }
+objc2-vision = { version = "0.3", default-features = false, features = [
+    "VNDetectBarcodesRequest",
+    "VNObservation",
+    "VNRecognizeTextRequest",
+    "VNRequest",
+    "VNRequestHandler",
+    "objc2-core-graphics",
+    "std",
+] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+[package.metadata.bundle]
+name = "GPUI TextSniper"
+identifier = "app.gpui.textsniper"
+short_description = "Capture and extract text from your Mac screen"
+osx_info_plist_exts = ["packaging/Info.plist"]
+osx_minimum_system_version = "13.0"
