@@ -12,6 +12,7 @@ use objc2_app_kit::{
 use objc2_foundation::NSString;
 
 use crate::history::CaptureEntry;
+use crate::i18n;
 use crate::settings::AppSettings;
 
 #[derive(Debug, Clone)]
@@ -115,6 +116,7 @@ impl StatusItem {
         recent: &[CaptureEntry],
     ) {
         COMMANDS.with(|c| c.borrow_mut().clear());
+        let t = i18n::resolve_locale(settings.ui_language);
         let menu =
             NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("GPUI TextSniper"));
         menu.setAutoenablesItems(false);
@@ -123,7 +125,7 @@ impl StatusItem {
             mtm,
             &menu,
             target,
-            "Capture Text",
+            t.menu_capture_text(),
             MenuCommand::CaptureText,
             Some(&settings.hotkeys.capture_text.display()),
             true,
@@ -132,7 +134,7 @@ impl StatusItem {
             mtm,
             &menu,
             target,
-            "Capture QR / Barcode",
+            t.menu_capture_qr(),
             MenuCommand::CaptureQr,
             settings
                 .hotkeys
@@ -146,7 +148,7 @@ impl StatusItem {
             mtm,
             &menu,
             target,
-            "Capture Previous Selection",
+            t.menu_capture_previous(),
             MenuCommand::CapturePrevious,
             settings
                 .hotkeys
@@ -160,7 +162,7 @@ impl StatusItem {
             mtm,
             &menu,
             target,
-            "Open Image…",
+            t.menu_open_image(),
             MenuCommand::OpenImage,
             None,
             true,
@@ -171,7 +173,7 @@ impl StatusItem {
             mtm,
             &menu,
             target,
-            "Keep Line Breaks",
+            t.menu_keep_line_breaks(),
             MenuCommand::ToggleKeepLineBreaks,
             settings.keep_line_breaks,
         );
@@ -179,7 +181,7 @@ impl StatusItem {
             mtm,
             &menu,
             target,
-            "Additive Clipboard",
+            t.menu_additive_clipboard(),
             MenuCommand::ToggleAdditive,
             settings.additive_clipboard,
         );
@@ -187,7 +189,7 @@ impl StatusItem {
             mtm,
             &menu,
             target,
-            "Text to Speech",
+            t.menu_text_to_speech(),
             MenuCommand::ToggleSpeech,
             settings.text_to_speech,
         );
@@ -195,7 +197,7 @@ impl StatusItem {
             mtm,
             &menu,
             target,
-            "Play Sound",
+            t.menu_play_sound(),
             MenuCommand::ToggleSound,
             settings.play_sound,
         );
@@ -203,7 +205,7 @@ impl StatusItem {
             mtm,
             &menu,
             target,
-            "Clear Additive Clipboard",
+            t.menu_clear_additive(),
             MenuCommand::ClearAdditive,
             None,
             settings.additive_clipboard,
@@ -212,16 +214,16 @@ impl StatusItem {
 
         if recent.is_empty() {
             let empty = NSMenuItem::new(mtm);
-            empty.setTitle(&NSString::from_str("No Recent Captures"));
+            empty.setTitle(&NSString::from_str(t.menu_no_recent()));
             empty.setEnabled(false);
             menu.addItem(&empty);
         } else {
             let header = NSMenuItem::new(mtm);
-            header.setTitle(&NSString::from_str("Recent"));
+            header.setTitle(&NSString::from_str(t.menu_recent()));
             header.setEnabled(false);
             menu.addItem(&header);
             for entry in recent.iter().take(8) {
-                let preview = preview_text(&entry.text);
+                let preview = preview_text(&entry.text, t.empty_preview());
                 add_item(
                     mtm,
                     &menu,
@@ -236,7 +238,7 @@ impl StatusItem {
                 mtm,
                 &menu,
                 target,
-                "Clear History",
+                t.menu_clear_history(),
                 MenuCommand::ClearHistory,
                 None,
                 true,
@@ -248,7 +250,7 @@ impl StatusItem {
             mtm,
             &menu,
             target,
-            "Screen Recording Settings…",
+            t.menu_screen_recording_settings(),
             MenuCommand::OpenScreenRecordingSettings,
             None,
             true,
@@ -257,7 +259,7 @@ impl StatusItem {
             mtm,
             &menu,
             target,
-            "Settings…",
+            t.menu_settings(),
             MenuCommand::OpenSettings,
             Some(","),
             true,
@@ -266,7 +268,7 @@ impl StatusItem {
             mtm,
             &menu,
             target,
-            "Quit",
+            t.menu_quit(),
             MenuCommand::Quit,
             Some("q"),
             true,
@@ -276,13 +278,17 @@ impl StatusItem {
     }
 }
 
-fn preview_text(text: &str) -> String {
+fn preview_text(text: &str, empty_label: &str) -> String {
     let one_line = text.lines().next().unwrap_or("").trim();
     let mut s: String = one_line.chars().take(40).collect();
     if one_line.chars().count() > 40 {
         s.push('…');
     }
-    if s.is_empty() { "(empty)".into() } else { s }
+    if s.is_empty() {
+        empty_label.into()
+    } else {
+        s
+    }
 }
 
 fn add_toggle(

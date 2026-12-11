@@ -7,8 +7,9 @@ use gpui::{
 };
 
 use crate::app::{AppHandle, mutate_settings};
+use crate::i18n::{self, Locale};
 use crate::platform;
-use crate::settings::RecognitionLanguage;
+use crate::settings::{RecognitionLanguage, UiLanguage};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -34,45 +35,58 @@ impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let handle = cx.global::<AppHandle>().clone();
         let settings = handle.state.lock().unwrap().settings.clone();
+        let t = i18n::resolve_locale(settings.ui_language);
         let page = self.page;
 
         div()
             .flex()
+            .flex_row()
             .size_full()
+            .overflow_hidden()
             .bg(rgb(0xf4f4f5))
             .text_color(rgb(0x18181b))
             .font_family(".SystemUIFont")
-            .child(sidebar(page, cx))
+            .child(sidebar(page, t, cx))
             .child(
                 div()
-                    .id("settings-content")
+                    .id(("settings-content", page as usize))
                     .flex_1()
-                    .flex()
-                    .flex_col()
-                    .p_6()
-                    .gap_4()
+                    .min_w_0()
+                    .h_full()
                     .overflow_y_scroll()
-                    .children(match page {
-                        Page::General => general_page(&settings, cx),
-                        Page::Recognition => recognition_page(&settings, cx),
-                        Page::Shortcuts => shortcuts_page(&settings, cx),
-                        Page::About => about_page(),
-                    }),
+                    .overflow_x_hidden()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .p_6()
+                            .gap_4()
+                            .children(match page {
+                                Page::General => general_page(&settings, t, cx),
+                                Page::Recognition => recognition_page(&settings, t, cx),
+                                Page::Shortcuts => shortcuts_page(&settings, t),
+                                Page::About => about_page(t),
+                            }),
+                    ),
             )
     }
 }
 
-fn sidebar(page: Page, cx: &mut Context<SettingsView>) -> impl IntoElement {
+fn sidebar(page: Page, t: Locale, cx: &mut Context<SettingsView>) -> impl IntoElement {
     let items = [
-        (Page::General, "General"),
-        (Page::Recognition, "Recognition"),
-        (Page::Shortcuts, "Shortcuts"),
-        (Page::About, "About"),
+        (Page::General, "tab-general", t.tab_general()),
+        (Page::Recognition, "tab-recognition", t.tab_recognition()),
+        (Page::Shortcuts, "tab-shortcuts", t.tab_shortcuts()),
+        (Page::About, "tab-about", t.tab_about()),
     ];
     div()
         .w(px(180.))
         .h_full()
+        .flex_shrink_0()
         .bg(rgb(0xe4e4e7))
+        .border_r_1()
+        .border_color(rgb(0xd4d4d8))
         .p_3()
         .flex()
         .flex_col()
@@ -84,12 +98,12 @@ fn sidebar(page: Page, cx: &mut Context<SettingsView>) -> impl IntoElement {
                 .text_sm()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(rgb(0x52525b))
-                .child("Settings"),
+                .child(t.settings_sidebar_title()),
         )
-        .children(items.into_iter().map(|(p, label)| {
+        .children(items.into_iter().map(|(p, id, label)| {
             let active = page == p;
             div()
-                .id(SharedString::from(label))
+                .id(id)
                 .px_3()
                 .py_2()
                 .rounded_md()
@@ -106,116 +120,196 @@ fn sidebar(page: Page, cx: &mut Context<SettingsView>) -> impl IntoElement {
 
 fn general_page(
     settings: &crate::settings::AppSettings,
+    t: Locale,
     cx: &mut Context<SettingsView>,
 ) -> Vec<gpui::AnyElement> {
     vec![
-        heading("General").into_any_element(),
+        heading(t.tab_general()).into_any_element(),
+        ui_language_row(settings.ui_language, t, cx),
         toggle_row(
-            "Keep Line Breaks",
-            "Preserve line breaks from the selection. Off joins lines into a paragraph.",
+            "toggle-keep-line-breaks",
+            t.menu_keep_line_breaks(),
+            t.keep_line_breaks_subtitle(),
             settings.keep_line_breaks,
+            t,
             cx,
             |s| s.keep_line_breaks = !s.keep_line_breaks,
         ),
         toggle_row(
-            "Additive Clipboard",
-            "Append each capture to the clipboard until you clear it.",
+            "toggle-additive-clipboard",
+            t.menu_additive_clipboard(),
+            t.additive_clipboard_subtitle(),
             settings.additive_clipboard,
+            t,
             cx,
             |s| s.additive_clipboard = !s.additive_clipboard,
         ),
         toggle_row(
-            "Clear Additive on Clipboard Change",
-            "Clear the additive buffer when the clipboard changes (e.g. after paste).",
+            "toggle-clear-additive",
+            t.clear_additive_on_paste_title(),
+            t.clear_additive_on_paste_subtitle(),
             settings.clear_additive_on_paste,
+            t,
             cx,
             |s| s.clear_additive_on_paste = !s.clear_additive_on_paste,
         ),
         toggle_row(
-            "Text to Speech",
-            "Speak recognized text with the system voice.",
+            "toggle-text-to-speech",
+            t.menu_text_to_speech(),
+            t.text_to_speech_subtitle(),
             settings.text_to_speech,
+            t,
             cx,
             |s| s.text_to_speech = !s.text_to_speech,
         ),
         toggle_row(
-            "Play Sound",
-            "Play a short confirmation sound after a successful capture.",
+            "toggle-play-sound",
+            t.menu_play_sound(),
+            t.play_sound_subtitle(),
             settings.play_sound,
+            t,
             cx,
             |s| s.play_sound = !s.play_sound,
         ),
         toggle_row(
-            "Show Notification",
-            "Show a brief “Copied to Clipboard” HUD.",
+            "toggle-show-notification",
+            t.show_notification_title(),
+            t.show_notification_subtitle(),
             settings.show_notification,
+            t,
             cx,
             |s| s.show_notification = !s.show_notification,
         ),
         toggle_row(
-            "Automatically Open Links",
-            "Open http(s) URLs found in text or QR payloads.",
+            "toggle-auto-open-links",
+            t.auto_open_links_title(),
+            t.auto_open_links_subtitle(),
             settings.auto_open_links,
+            t,
             cx,
             |s| s.auto_open_links = !s.auto_open_links,
         ),
         toggle_row(
-            "Launch at Login",
-            "Start GPUI TextSniper when you log in.",
+            "toggle-launch-at-login",
+            t.launch_at_login_title(),
+            t.launch_at_login_subtitle(),
             settings.launch_at_login,
+            t,
             cx,
-            |s| {
-                s.launch_at_login = !s.launch_at_login;
-            },
+            |s| s.launch_at_login = !s.launch_at_login,
         ),
-        rate_row(settings.speech_rate, cx),
-        permission_row(cx),
+        rate_row(settings.speech_rate, t, cx),
+        permission_row(t, cx),
     ]
+}
+
+fn ui_language_row(
+    current: UiLanguage,
+    t: Locale,
+    cx: &mut Context<SettingsView>,
+) -> gpui::AnyElement {
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .px_3()
+        .py_3()
+        .rounded_lg()
+        .bg(rgb(0xffffff))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .w_full()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child(t.ui_language_title()),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .text_sm()
+                        .text_color(rgb(0x71717a))
+                        .child(t.ui_language_subtitle()),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .gap_1()
+                .children(UiLanguage::ALL.iter().enumerate().map(|(idx, &choice)| {
+                    let active = current == choice;
+                    div()
+                        .id(("ui-lang", idx))
+                        .whitespace_nowrap()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .bg(if active { rgb(0x2563eb) } else { rgb(0xe4e4e7) })
+                        .text_color(if active { rgb(0xffffff) } else { rgb(0x3f3f46) })
+                        .child(t.ui_language_option(choice))
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            let handle = cx.global::<AppHandle>().clone();
+                            mutate_settings(&handle, |s| s.ui_language = choice);
+                            window.set_window_title(
+                                i18n::resolve_locale(choice).settings_window_title(),
+                            );
+                            cx.notify();
+                        }))
+                })),
+        )
+        .into_any_element()
 }
 
 fn recognition_page(
     settings: &crate::settings::AppSettings,
+    t: Locale,
     cx: &mut Context<SettingsView>,
 ) -> Vec<gpui::AnyElement> {
-    let mut els = vec![
-        heading("Recognition").into_any_element(),
-        toggle_row(
-            "Automatically Detect Language",
-            "Let Vision pick languages (macOS Ventura+). Disable to force the primary language.",
-            settings.auto_detect_language,
-            cx,
-            |s| s.auto_detect_language = !s.auto_detect_language,
-        ),
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(label("Primary Language"))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(0x71717a))
-                    .child(settings.recognition_language.label().to_string()),
-            )
-            .into_any_element(),
-    ];
-
+    let mut lang_rows = Vec::with_capacity(RecognitionLanguage::ALL.len());
     for lang in RecognitionLanguage::ALL {
         let selected = settings.recognition_language == *lang;
         let lang = *lang;
-        els.push(
+        lang_rows.push(
             div()
                 .id(SharedString::from(lang.label()))
+                .w_full()
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap_3()
                 .px_3()
                 .py_2()
                 .rounded_md()
                 .cursor_pointer()
                 .when(selected, |el| el.bg(rgb(0xdbeafe)))
                 .hover(|el| el.bg(rgb(0xe4e4e7)))
-                .child(lang.label())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(t.recognition_language_label(lang)),
+                )
+                .when(selected, |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(0x2563eb))
+                            .child("✓"),
+                    )
+                })
                 .on_click(cx.listener(move |_, _, _, cx| {
                     let handle = cx.global::<AppHandle>().clone();
                     mutate_settings(&handle, |s| s.recognition_language = lang);
@@ -224,90 +318,128 @@ fn recognition_page(
                 .into_any_element(),
         );
     }
-    els
-}
 
-fn shortcuts_page(
-    settings: &crate::settings::AppSettings,
-    _cx: &mut Context<SettingsView>,
-) -> Vec<gpui::AnyElement> {
     vec![
-        heading("Shortcuts").into_any_element(),
+        heading(t.tab_recognition()).into_any_element(),
+        toggle_row(
+            "toggle-auto-detect-language",
+            t.auto_detect_language_title(),
+            t.auto_detect_language_subtitle(),
+            settings.auto_detect_language,
+            t,
+            cx,
+            |s| s.auto_detect_language = !s.auto_detect_language,
+        ),
         div()
-            .text_sm()
-            .text_color(rgb(0x52525b))
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(label(t.primary_language_title()))
             .child(
-                "Edit shortcuts by changing settings.toml, or use the defaults below. Carbon hotkeys do not require Accessibility permission.",
+                div()
+                    .w_full()
+                    .text_sm()
+                    .text_color(rgb(0x71717a))
+                    .child(t.recognition_language_label(settings.recognition_language)),
             )
             .into_any_element(),
-        shortcut_row("Capture Text", &settings.hotkeys.capture_text.display()),
-        shortcut_row(
-            "Capture with Line Breaks",
-            &optional_hotkey(&settings.hotkeys.capture_with_line_breaks),
-        ),
-        shortcut_row(
-            "Capture without Line Breaks",
-            &optional_hotkey(&settings.hotkeys.capture_without_line_breaks),
-        ),
-        shortcut_row(
-            "Capture Previous Selection",
-            &optional_hotkey(&settings.hotkeys.capture_previous),
-        ),
-        shortcut_row(
-            "Capture QR / Barcode",
-            &optional_hotkey(&settings.hotkeys.capture_qr),
-        ),
-        shortcut_row(
-            "Capture with Speech",
-            &optional_hotkey(&settings.hotkeys.capture_with_speech),
-        ),
-        shortcut_row(
-            "Toggle Additive Clipboard",
-            &optional_hotkey(&settings.hotkeys.toggle_additive),
-        ),
-        shortcut_row(
-            "Clear Additive Clipboard",
-            &optional_hotkey(&settings.hotkeys.clear_additive),
-        ),
-        shortcut_row(
-            "Stop Speaking",
-            &optional_hotkey(&settings.hotkeys.stop_speaking),
-        ),
         div()
-            .mt_2()
-            .text_xs()
-            .text_color(rgb(0x71717a))
-            .child(format!(
-                "Config file: {}",
-                crate::settings::AppSettings::config_path()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|_| "(unknown)".into())
-            ))
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded_lg()
+            .bg(rgb(0xffffff))
+            .children(lang_rows)
             .into_any_element(),
     ]
 }
 
-fn about_page() -> Vec<gpui::AnyElement> {
+fn shortcuts_page(settings: &crate::settings::AppSettings, t: Locale) -> Vec<gpui::AnyElement> {
+    let config_path = crate::settings::AppSettings::config_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| t.unknown_path().into());
     vec![
-        heading("About").into_any_element(),
+        heading(t.tab_shortcuts()).into_any_element(),
         div()
+            .w_full()
+            .text_sm()
+            .text_color(rgb(0x52525b))
+            .child(t.shortcuts_subtitle())
+            .into_any_element(),
+        shortcut_row(
+            t.shortcut_capture_text(),
+            &settings.hotkeys.capture_text.display(),
+        ),
+        shortcut_row(
+            t.shortcut_capture_with_line_breaks(),
+            &optional_hotkey(&settings.hotkeys.capture_with_line_breaks, t),
+        ),
+        shortcut_row(
+            t.shortcut_capture_without_line_breaks(),
+            &optional_hotkey(&settings.hotkeys.capture_without_line_breaks, t),
+        ),
+        shortcut_row(
+            t.shortcut_capture_previous(),
+            &optional_hotkey(&settings.hotkeys.capture_previous, t),
+        ),
+        shortcut_row(
+            t.shortcut_capture_qr(),
+            &optional_hotkey(&settings.hotkeys.capture_qr, t),
+        ),
+        shortcut_row(
+            t.shortcut_capture_with_speech(),
+            &optional_hotkey(&settings.hotkeys.capture_with_speech, t),
+        ),
+        shortcut_row(
+            t.shortcut_toggle_additive(),
+            &optional_hotkey(&settings.hotkeys.toggle_additive, t),
+        ),
+        shortcut_row(
+            t.shortcut_clear_additive(),
+            &optional_hotkey(&settings.hotkeys.clear_additive, t),
+        ),
+        shortcut_row(
+            t.shortcut_stop_speaking(),
+            &optional_hotkey(&settings.hotkeys.stop_speaking, t),
+        ),
+        div()
+            .w_full()
+            .mt_2()
+            .text_xs()
+            .text_color(rgb(0x71717a))
+            .child(t.config_file_label(&config_path))
+            .into_any_element(),
+    ]
+}
+
+fn about_page(t: Locale) -> Vec<gpui::AnyElement> {
+    vec![
+        heading(t.tab_about()).into_any_element(),
+        div()
+            .w_full()
             .text_lg()
             .font_weight(gpui::FontWeight::BOLD)
             .child("GPUI TextSniper")
             .into_any_element(),
         div()
+            .w_full()
             .text_sm()
             .text_color(rgb(0x52525b))
-            .child("A macOS-only, open-source OCR menu bar app inspired by TextSniper.")
+            .child(t.about_description())
             .into_any_element(),
         div()
+            .w_full()
             .text_sm()
-            .child("Built with Rust, GPUI, ScreenCaptureKit, and Vision.")
+            .child(t.about_stack())
             .into_any_element(),
         div()
+            .w_full()
             .text_sm()
             .text_color(rgb(0x71717a))
-            .child("License: MIT")
+            .child(t.about_license())
             .into_any_element(),
     ]
 }
@@ -325,18 +457,21 @@ fn label(title: &str) -> impl IntoElement {
         .child(title.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn toggle_row(
+    id: &'static str,
     title: &str,
     subtitle: &str,
     on: bool,
+    t: Locale,
     cx: &mut Context<SettingsView>,
     update: impl Fn(&mut crate::settings::AppSettings) + 'static + Clone,
 ) -> gpui::AnyElement {
-    let title_s = title.to_string();
     div()
-        .id(SharedString::from(title_s.clone()))
+        .id(id)
+        .w_full()
         .flex()
-        .items_start()
+        .items_center()
         .justify_between()
         .gap_4()
         .px_3()
@@ -347,12 +482,19 @@ fn toggle_row(
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(div().font_weight(gpui::FontWeight::MEDIUM).child(title_s))
                 .child(
                     div()
+                        .w_full()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child(title.to_string()),
+                )
+                .child(
+                    div()
+                        .w_full()
                         .text_sm()
                         .text_color(rgb(0x71717a))
                         .child(subtitle.to_string()),
@@ -360,13 +502,16 @@ fn toggle_row(
         )
         .child(
             div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
                 .px_2()
                 .py_1()
                 .rounded_md()
                 .bg(if on { rgb(0x2563eb) } else { rgb(0xd4d4d8) })
                 .text_color(if on { rgb(0xffffff) } else { rgb(0x3f3f46) })
                 .text_xs()
-                .child(if on { "ON" } else { "OFF" }),
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .child(if on { t.toggle_on() } else { t.toggle_off() }),
         )
         .on_click(cx.listener(move |_, _, _, cx| {
             let handle = cx.global::<AppHandle>().clone();
@@ -376,27 +521,33 @@ fn toggle_row(
         .into_any_element()
 }
 
-fn rate_row(rate: f32, cx: &mut Context<SettingsView>) -> gpui::AnyElement {
+fn rate_row(rate: f32, t: Locale, cx: &mut Context<SettingsView>) -> gpui::AnyElement {
     div()
+        .w_full()
         .flex()
         .items_center()
         .justify_between()
+        .gap_4()
         .px_3()
         .py_3()
         .rounded_lg()
         .bg(rgb(0xffffff))
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_1()
                 .child(
                     div()
+                        .w_full()
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .child("Speech Rate"),
+                        .child(t.speech_rate_title()),
                 )
                 .child(
                     div()
+                        .w_full()
                         .text_sm()
                         .text_color(rgb(0x71717a))
                         .child(format!("{:.0}%", rate * 100.0)),
@@ -404,6 +555,7 @@ fn rate_row(rate: f32, cx: &mut Context<SettingsView>) -> gpui::AnyElement {
         )
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .gap_2()
                 .child(step_btn("−", cx, |s| {
@@ -436,42 +588,59 @@ fn step_btn(
         }))
 }
 
-fn permission_row(cx: &mut Context<SettingsView>) -> gpui::AnyElement {
+fn permission_row(t: Locale, cx: &mut Context<SettingsView>) -> gpui::AnyElement {
     let granted = platform::has_screen_recording();
     div()
+        .w_full()
         .flex()
         .items_center()
         .justify_between()
+        .gap_4()
         .px_3()
         .py_3()
         .rounded_lg()
         .bg(rgb(0xffffff))
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_1()
                 .child(
                     div()
+                        .w_full()
                         .font_weight(gpui::FontWeight::MEDIUM)
-                        .child("Screen Recording"),
+                        .child(t.screen_recording_title()),
                 )
-                .child(div().text_sm().text_color(rgb(0x71717a)).child(if granted {
-                    "Permission granted"
-                } else {
-                    "Required to capture the screen"
-                })),
+                .child(
+                    div()
+                        .w_full()
+                        .text_sm()
+                        .text_color(rgb(0x71717a))
+                        .child(if granted {
+                            t.permission_granted()
+                        } else {
+                            t.permission_required_subtitle()
+                        }),
+                ),
         )
         .child(
             div()
                 .id("open-perm")
+                .flex_shrink_0()
+                .whitespace_nowrap()
                 .px_3()
                 .py_1()
                 .rounded_md()
                 .bg(rgb(0x2563eb))
                 .text_color(rgb(0xffffff))
                 .cursor_pointer()
-                .child(if granted { "Open Settings" } else { "Grant…" })
+                .child(if granted {
+                    t.open_settings_button()
+                } else {
+                    t.grant_button()
+                })
                 .on_click(cx.listener(|_, _, _, _cx| {
                     if !platform::has_screen_recording() {
                         let _ = platform::request_screen_recording();
@@ -484,16 +653,20 @@ fn permission_row(cx: &mut Context<SettingsView>) -> gpui::AnyElement {
 
 fn shortcut_row(title: &str, value: &str) -> gpui::AnyElement {
     div()
+        .w_full()
         .flex()
         .items_center()
         .justify_between()
+        .gap_4()
         .px_3()
         .py_2()
         .rounded_lg()
         .bg(rgb(0xffffff))
-        .child(title.to_string())
+        .child(div().flex_1().min_w_0().child(title.to_string()))
         .child(
             div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
                 .px_2()
                 .py_1()
                 .rounded_md()
@@ -505,19 +678,27 @@ fn shortcut_row(title: &str, value: &str) -> gpui::AnyElement {
         .into_any_element()
 }
 
-fn optional_hotkey(hk: &Option<crate::settings::Hotkey>) -> String {
+fn optional_hotkey(hk: &Option<crate::settings::Hotkey>, t: Locale) -> String {
     hk.as_ref()
         .map(|h| h.display())
-        .unwrap_or_else(|| "Not set".into())
+        .unwrap_or_else(|| t.shortcut_not_set().into())
 }
 
 pub fn open_settings(cx: &mut App) {
+    let ui_language = cx
+        .global::<AppHandle>()
+        .state
+        .lock()
+        .unwrap()
+        .settings
+        .ui_language;
+    let title = i18n::resolve_locale(ui_language).settings_window_title();
     let bounds = Bounds::centered(None, size(px(720.), px(560.)), cx);
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(gpui::TitlebarOptions {
-                title: Some("GPUI TextSniper Settings".into()),
+                title: Some(title.into()),
                 appears_transparent: false,
                 traffic_light_position: None,
             }),

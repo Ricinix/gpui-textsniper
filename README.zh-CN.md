@@ -43,12 +43,17 @@ cd gpui-textsniper
 cargo build --release
 ```
 
-### 打包为 .app
+### 打包为 .app / .dmg
 
 ```bash
 bash packaging/bundle.sh
 open "target/GPUI TextSniper.app"
+
+# 或直接打包为可拖拽安装的 .dmg 镜像
+bash packaging/dmg.sh
 ```
+
+如需避免重编后反复重新授予屏幕录制权限，可指定钥匙串证书名进行签名：`SIGN_IDENTITY="你的证书名" bash packaging/dmg.sh`。
 
 ## 使用
 

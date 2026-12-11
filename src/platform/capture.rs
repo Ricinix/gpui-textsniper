@@ -73,21 +73,29 @@ pub fn displays() -> Vec<DisplayInfo> {
         .collect()
 }
 
+/// Pick the display with the largest overlap area with `selection`.
+fn select_display(displays: &[DisplayInfo], selection: SelectionRect) -> Option<DisplayInfo> {
+    displays
+        .iter()
+        .filter_map(|d| {
+            let ix = (selection.x + selection.width).min(d.x + d.width) - selection.x.max(d.x);
+            let iy = (selection.y + selection.height).min(d.y + d.height) - selection.y.max(d.y);
+            if ix > 0.0 && iy > 0.0 {
+                Some((ix * iy, d))
+            } else {
+                None
+            }
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, d)| d.clone())
+}
+
 /// Capture a global-point selection (top-left origin, points) as RGBA at backing pixels.
 pub fn capture_region(selection: SelectionRect) -> Result<CapturedImage> {
     let displays = displays();
-    let display = displays
-        .iter()
-        .find(|d| {
-            selection.x + selection.width > d.x
-                && selection.x < d.x + d.width
-                && selection.y + selection.height > d.y
-                && selection.y < d.y + d.height
-        })
-        .cloned()
+    let display = select_display(&displays, selection)
         .ok_or_else(|| anyhow!("selection is outside any display"))?;
 
-    let scale = display.scale;
     let clip_x = selection.x.max(display.x);
     let clip_y = selection.y.max(display.y);
     let clip_r = (selection.x + selection.width).min(display.x + display.width);
@@ -98,66 +106,41 @@ pub fn capture_region(selection: SelectionRect) -> Result<CapturedImage> {
     let local_x = clip_x - display.x;
     let local_y = clip_y - display.y;
 
-    let pixel_w = (w * scale).round().max(1.0) as usize;
-    let pixel_h = (h * scale).round().max(1.0) as usize;
-
+    let source_rect = CGRect::new(CGPoint::new(local_x, local_y), CGSize::new(w, h));
     let (tx, rx) = mpsc::channel::<Result<CapturedImage>>();
 
     unsafe {
+        // Never block inside this callback: ScreenCaptureKit delivers both
+        // shareable-content and screenshot completions on its internal serial
+        // XPC reply queue, so waiting synchronously for the screenshot here
+        // deadlocks until timeout.
         let handler = RcBlock::new(
             move |content: *mut SCShareableContent, error: *mut NSError| {
-                let result = (|| {
-                    if !error.is_null() {
-                        let err = &*error;
-                        return Err(anyhow!("{}", err.localizedDescription()));
+                match build_screenshot_request(content, error, &display, source_rect) {
+                    Ok((filter, config)) => {
+                        let img_tx = tx.clone();
+                        let img_handler =
+                            RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
+                                let res = if !error.is_null() {
+                                    Err(anyhow!("{}", (*error).localizedDescription()))
+                                } else if image.is_null() {
+                                    Err(anyhow!("ScreenCaptureKit returned no image"))
+                                } else {
+                                    cgimage_to_rgba(&*image)
+                                };
+                                let _ = img_tx.send(res);
+                            });
+
+                        SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
+                            &filter,
+                            &config,
+                            Some(&img_handler),
+                        );
                     }
-                    let content = content.as_ref().context("no shareable content")?;
-                    let displays = content.displays();
-                    let sc_display = find_display(&displays, display.id).ok_or_else(|| {
-                        anyhow!("display {} not in shareable content", display.id)
-                    })?;
-
-                    let filter = SCContentFilter::initWithDisplay_excludingWindows(
-                        SCContentFilter::alloc(),
-                        &sc_display,
-                        &NSArray::from_slice(&[]),
-                    );
-
-                    let config = SCStreamConfiguration::new();
-                    config.setWidth(pixel_w);
-                    config.setHeight(pixel_h);
-                    config.setShowsCursor(false);
-                    config.setSourceRect(CGRect::new(
-                        CGPoint::new(local_x, local_y),
-                        CGSize::new(w, h),
-                    ));
-                    // Capture at the display's backing scale.
-                    config.setScalesToFit(false);
-
-                    let (img_tx, img_rx) = mpsc::channel();
-                    let img_handler =
-                        RcBlock::new(move |image: *mut CGImage, error: *mut NSError| {
-                            let res = if !error.is_null() {
-                                Err(anyhow!("{}", (*error).localizedDescription()))
-                            } else if image.is_null() {
-                                Err(anyhow!("ScreenCaptureKit returned no image"))
-                            } else {
-                                cgimage_to_rgba(&*image)
-                            };
-                            let _ = img_tx.send(res);
-                        });
-
-                    SCScreenshotManager::captureImageWithFilter_configuration_completionHandler(
-                        &filter,
-                        &config,
-                        Some(&img_handler),
-                    );
-
-                    img_rx
-                        .recv_timeout(Duration::from_secs(8))
-                        .map_err(|_| anyhow!("capture timed out"))?
-                })();
-                let _ = tx.send(result);
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                    }
+                }
             },
         );
 
@@ -165,7 +148,51 @@ pub fn capture_region(selection: SelectionRect) -> Result<CapturedImage> {
     }
 
     rx.recv_timeout(Duration::from_secs(10))
-        .map_err(|_| anyhow!("shareable content timed out"))?
+        .map_err(|_| anyhow!("capture timed out"))?
+}
+
+unsafe fn build_screenshot_request(
+    content: *mut SCShareableContent,
+    error: *mut NSError,
+    display: &DisplayInfo,
+    source_rect: CGRect,
+) -> Result<(Retained<SCContentFilter>, Retained<SCStreamConfiguration>)> {
+    if !error.is_null() {
+        let err = unsafe { &*error };
+        return Err(anyhow!("{}", err.localizedDescription()));
+    }
+    let content = unsafe { content.as_ref() }.context("no shareable content")?;
+    let displays = unsafe { content.displays() };
+    let sc_display = find_display(&displays, display.id)
+        .ok_or_else(|| anyhow!("display {} not in shareable content", display.id))?;
+
+    let filter = unsafe {
+        SCContentFilter::initWithDisplay_excludingWindows(
+            SCContentFilter::alloc(),
+            &sc_display,
+            &NSArray::from_slice(&[]),
+        )
+    };
+
+    let filter_scale = unsafe { filter.pointPixelScale() } as f64;
+    let scale = if filter_scale > 0.0 {
+        filter_scale
+    } else {
+        display.scale
+    };
+    let pixel_w = (source_rect.size.width * scale).round().max(1.0) as usize;
+    let pixel_h = (source_rect.size.height * scale).round().max(1.0) as usize;
+
+    let config = unsafe { SCStreamConfiguration::new() };
+    unsafe {
+        config.setWidth(pixel_w);
+        config.setHeight(pixel_h);
+        config.setShowsCursor(false);
+        config.setSourceRect(source_rect);
+        // Capture at the display's backing scale.
+        config.setScalesToFit(false);
+    }
+    Ok((filter, config))
 }
 
 fn find_display(displays: &NSArray<SCDisplay>, id: u32) -> Option<Retained<SCDisplay>> {
@@ -208,4 +235,75 @@ unsafe fn cgimage_to_rgba(source: &CGImage) -> Result<CapturedImage> {
         height: height as u32,
         rgba: bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dual_displays() -> Vec<DisplayInfo> {
+        vec![
+            DisplayInfo {
+                id: 3,
+                x: 0.0,
+                y: 0.0,
+                width: 2560.0,
+                height: 1440.0,
+                scale: 2.0,
+            },
+            DisplayInfo {
+                id: 1,
+                x: 2560.0,
+                y: 0.0,
+                width: 2560.0,
+                height: 1440.0,
+                scale: 2.0,
+            },
+        ]
+    }
+
+    #[test]
+    fn select_display_picks_largest_overlap() {
+        let displays = dual_displays();
+        // Slightly crosses the left border of display 1 into display 3.
+        let sel = SelectionRect {
+            x: 2558.0,
+            y: 100.0,
+            width: 200.0,
+            height: 100.0,
+        };
+        let picked = select_display(&displays, sel).expect("should match a display");
+        assert_eq!(picked.id, 1);
+    }
+
+    #[test]
+    fn select_display_returns_none_outside_bounds() {
+        let displays = dual_displays();
+        let sel = SelectionRect {
+            x: 6000.0,
+            y: 100.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        assert!(select_display(&displays, sel).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires interactive macOS session with Screen Recording permission"]
+    fn capture_region_and_ocr_smoke() {
+        let img = capture_region(SelectionRect {
+            x: 100.0,
+            y: 50.0,
+            width: 400.0,
+            height: 200.0,
+        })
+        .expect("capture_region should succeed without deadlocking");
+        assert!(img.width > 0 && img.height > 0);
+        assert_eq!(img.rgba.len(), (img.width * img.height * 4) as usize);
+
+        let settings = crate::settings::AppSettings::default();
+        let lines = crate::platform::recognize_text(&img, &settings)
+            .expect("Vision OCR should succeed");
+        eprintln!("Captured {}x{}, OCR lines: {:?}", img.width, img.height, lines);
+    }
 }

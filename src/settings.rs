@@ -6,9 +6,23 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UiLanguage {
+    #[default]
+    System,
+    English,
+    SimplifiedChinese,
+}
+
+impl UiLanguage {
+    pub const ALL: &'static [UiLanguage] = &[Self::System, Self::English, Self::SimplifiedChinese];
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    pub ui_language: UiLanguage,
     pub keep_line_breaks: bool,
     pub additive_clipboard: bool,
     pub clear_additive_on_paste: bool,
@@ -28,6 +42,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            ui_language: UiLanguage::System,
             keep_line_breaks: true,
             additive_clipboard: false,
             clear_additive_on_paste: false,
@@ -367,5 +382,12 @@ mod tests {
         let text =
             join_as_paragraph(&["This is a hyphen-".into(), "ated word across lines.".into()]);
         assert_eq!(text, "This is a hyphenated word across lines.");
+    }
+
+    #[test]
+    fn old_settings_default_ui_language_to_system() {
+        let settings: AppSettings = toml::from_str("keep_line_breaks = false\n").unwrap();
+        assert_eq!(settings.ui_language, UiLanguage::System);
+        assert!(!settings.keep_line_breaks);
     }
 }

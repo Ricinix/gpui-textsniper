@@ -1,0 +1,439 @@
+//! UI localization (English and Simplified Chinese), with automatic macOS locale detection.
+
+use crate::settings::{RecognitionLanguage, UiLanguage};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Locale {
+    En,
+    ZhHans,
+}
+
+pub fn resolve_locale(pref: UiLanguage) -> Locale {
+    match pref {
+        UiLanguage::English => Locale::En,
+        UiLanguage::SimplifiedChinese => Locale::ZhHans,
+        UiLanguage::System => detect_system_locale(),
+    }
+}
+
+fn detect_system_locale() -> Locale {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(first) = objc2_foundation::NSLocale::preferredLanguages().firstObject() {
+            return locale_from_tag(&first.to_string());
+        }
+    }
+
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(var)
+            && !val.is_empty()
+        {
+            return locale_from_tag(&val);
+        }
+    }
+
+    Locale::En
+}
+
+fn locale_from_tag(tag: &str) -> Locale {
+    let lower = tag.trim().to_ascii_lowercase();
+    if lower == "zh" || lower.starts_with("zh-") || lower.starts_with("zh_") {
+        Locale::ZhHans
+    } else {
+        Locale::En
+    }
+}
+
+impl Locale {
+    fn pick(self, en: &'static str, zh: &'static str) -> &'static str {
+        match self {
+            Self::En => en,
+            Self::ZhHans => zh,
+        }
+    }
+
+    // ── Menu bar ──────────────────────────────────────────────────────────────
+
+    pub fn menu_capture_text(self) -> &'static str {
+        self.pick("Capture Text", "截取文字")
+    }
+
+    pub fn menu_capture_qr(self) -> &'static str {
+        self.pick("Capture QR / Barcode", "识别二维码 / 条码")
+    }
+
+    pub fn menu_capture_previous(self) -> &'static str {
+        self.pick("Capture Previous Selection", "重新截取上次区域")
+    }
+
+    pub fn menu_open_image(self) -> &'static str {
+        self.pick("Open Image…", "打开图片…")
+    }
+
+    pub fn menu_keep_line_breaks(self) -> &'static str {
+        self.pick("Keep Line Breaks", "保留换行")
+    }
+
+    pub fn menu_additive_clipboard(self) -> &'static str {
+        self.pick("Additive Clipboard", "叠加剪贴板")
+    }
+
+    pub fn menu_text_to_speech(self) -> &'static str {
+        self.pick("Text to Speech", "朗读文字")
+    }
+
+    pub fn menu_play_sound(self) -> &'static str {
+        self.pick("Play Sound", "提示音")
+    }
+
+    pub fn menu_clear_additive(self) -> &'static str {
+        self.pick("Clear Additive Clipboard", "清空叠加剪贴板")
+    }
+
+    pub fn menu_no_recent(self) -> &'static str {
+        self.pick("No Recent Captures", "暂无最近记录")
+    }
+
+    pub fn menu_recent(self) -> &'static str {
+        self.pick("Recent", "最近记录")
+    }
+
+    pub fn menu_clear_history(self) -> &'static str {
+        self.pick("Clear History", "清空历史")
+    }
+
+    pub fn menu_screen_recording_settings(self) -> &'static str {
+        self.pick("Screen Recording Settings…", "屏幕录制权限设置…")
+    }
+
+    pub fn menu_settings(self) -> &'static str {
+        self.pick("Settings…", "设置…")
+    }
+
+    pub fn menu_quit(self) -> &'static str {
+        self.pick("Quit", "退出")
+    }
+
+    pub fn empty_preview(self) -> &'static str {
+        self.pick("(empty)", "（空）")
+    }
+
+    // ── HUD & dialogs ─────────────────────────────────────────────────────────
+
+    pub fn hud_copied(self) -> &'static str {
+        self.pick("Copied to Clipboard", "已复制到剪贴板")
+    }
+
+    pub fn hud_permission_required(self) -> &'static str {
+        self.pick("Screen Recording permission required", "需要屏幕录制权限")
+    }
+
+    pub fn hud_no_previous_selection(self) -> &'static str {
+        self.pick("No previous selection", "没有上次选区记录")
+    }
+
+    pub fn hud_no_text_found(self) -> &'static str {
+        self.pick("No text found", "未识别到文字")
+    }
+
+    pub fn hud_no_barcode_found(self) -> &'static str {
+        self.pick("No QR code or barcode found", "未识别到二维码或条码")
+    }
+
+    pub fn hud_recognition_failed(self) -> &'static str {
+        self.pick("Recognition failed", "识别失败")
+    }
+
+    pub fn open_image_prompt(self) -> &'static str {
+        self.pick("Choose an image to recognize", "选择要识别的图片")
+    }
+
+    // ── Settings shell ────────────────────────────────────────────────────────
+
+    pub fn settings_window_title(self) -> &'static str {
+        self.pick("GPUI TextSniper Settings", "GPUI TextSniper 设置")
+    }
+
+    pub fn settings_sidebar_title(self) -> &'static str {
+        self.pick("Settings", "设置")
+    }
+
+    pub fn tab_general(self) -> &'static str {
+        self.pick("General", "通用")
+    }
+
+    pub fn tab_recognition(self) -> &'static str {
+        self.pick("Recognition", "识别")
+    }
+
+    pub fn tab_shortcuts(self) -> &'static str {
+        self.pick("Shortcuts", "快捷键")
+    }
+
+    pub fn tab_about(self) -> &'static str {
+        self.pick("About", "关于")
+    }
+
+    pub fn toggle_on(self) -> &'static str {
+        self.pick("ON", "开")
+    }
+
+    pub fn toggle_off(self) -> &'static str {
+        self.pick("OFF", "关")
+    }
+
+    // ── General page ──────────────────────────────────────────────────────────
+
+    pub fn ui_language_title(self) -> &'static str {
+        self.pick("Interface Language", "界面语言")
+    }
+
+    pub fn ui_language_subtitle(self) -> &'static str {
+        self.pick(
+            "Choose the language for menus, notifications, and settings.",
+            "设置菜单栏、提示浮窗与设置界面的显示语言。",
+        )
+    }
+
+    pub fn ui_language_option(self, lang: UiLanguage) -> &'static str {
+        match lang {
+            UiLanguage::System => self.pick("System", "跟随系统"),
+            UiLanguage::English => "English",
+            UiLanguage::SimplifiedChinese => "简体中文",
+        }
+    }
+
+    pub fn keep_line_breaks_subtitle(self) -> &'static str {
+        self.pick(
+            "Preserve line breaks from the selection. Off joins lines into a paragraph.",
+            "保留选区中的原始换行；关闭时将多行合并为段落。",
+        )
+    }
+
+    pub fn additive_clipboard_subtitle(self) -> &'static str {
+        self.pick(
+            "Append each capture to the clipboard until you clear it.",
+            "将每次识别结果追加到剪贴板，直到手动清空。",
+        )
+    }
+
+    pub fn clear_additive_on_paste_title(self) -> &'static str {
+        self.pick("Clear Additive on Clipboard Change", "剪贴板变化时清空叠加区")
+    }
+
+    pub fn clear_additive_on_paste_subtitle(self) -> &'static str {
+        self.pick(
+            "Clear the additive buffer when the clipboard changes (e.g. after paste).",
+            "检测到剪贴板内容被外部修改时自动清空叠加缓存。",
+        )
+    }
+
+    pub fn text_to_speech_subtitle(self) -> &'static str {
+        self.pick("Speak recognized text with the system voice.", "使用系统语音朗读识别出的文字。")
+    }
+
+    pub fn play_sound_subtitle(self) -> &'static str {
+        self.pick("Play a short confirmation sound after a successful capture.", "识别成功后播放简短的提示音。")
+    }
+
+    pub fn show_notification_title(self) -> &'static str {
+        self.pick("Show Notification", "显示浮窗提示")
+    }
+
+    pub fn show_notification_subtitle(self) -> &'static str {
+        self.pick("Show a brief “Copied to Clipboard” HUD.", "识别完成后显示简短的“已复制到剪贴板”浮窗提示。")
+    }
+
+    pub fn auto_open_links_title(self) -> &'static str {
+        self.pick("Automatically Open Links", "自动打开链接")
+    }
+
+    pub fn auto_open_links_subtitle(self) -> &'static str {
+        self.pick("Open http(s) URLs found in text or QR payloads.", "自动打开识别文本或二维码中的 http(s) 链接。")
+    }
+
+    pub fn launch_at_login_title(self) -> &'static str {
+        self.pick("Launch at Login", "登录时启动")
+    }
+
+    pub fn launch_at_login_subtitle(self) -> &'static str {
+        self.pick("Start GPUI TextSniper when you log in.", "登录 macOS 时自动启动 GPUI TextSniper。")
+    }
+
+    pub fn speech_rate_title(self) -> &'static str {
+        self.pick("Speech Rate", "朗读语速")
+    }
+
+    pub fn screen_recording_title(self) -> &'static str {
+        self.pick("Screen Recording", "屏幕录制权限")
+    }
+
+    pub fn permission_granted(self) -> &'static str {
+        self.pick("Permission granted", "已授权")
+    }
+
+    pub fn permission_required_subtitle(self) -> &'static str {
+        self.pick("Required to capture the screen", "需要授权才能截取屏幕上的文字")
+    }
+
+    pub fn open_settings_button(self) -> &'static str {
+        self.pick("Open Settings", "打开设置")
+    }
+
+    pub fn grant_button(self) -> &'static str {
+        self.pick("Grant…", "去授权…")
+    }
+
+    // ── Recognition page ──────────────────────────────────────────────────────
+
+    pub fn auto_detect_language_title(self) -> &'static str {
+        self.pick("Automatically Detect Language", "自动检测语言")
+    }
+
+    pub fn auto_detect_language_subtitle(self) -> &'static str {
+        self.pick(
+            "Let Vision pick languages (macOS Ventura+). Disable to force the primary language.",
+            "由 Apple Vision 自动识别语言（macOS Ventura+）。关闭后将强制使用主语言。",
+        )
+    }
+
+    pub fn primary_language_title(self) -> &'static str {
+        self.pick("Primary Language", "主语言")
+    }
+
+    pub fn recognition_language_label(self, lang: RecognitionLanguage) -> &'static str {
+        match self {
+            Self::En => lang.label(),
+            Self::ZhHans => match lang {
+                RecognitionLanguage::Auto => "自动",
+                RecognitionLanguage::English => "英语",
+                RecognitionLanguage::SimplifiedChinese => "简体中文",
+                RecognitionLanguage::TraditionalChinese => "繁体中文",
+                RecognitionLanguage::Japanese => "日语",
+                RecognitionLanguage::Korean => "韩语",
+                RecognitionLanguage::French => "法语",
+                RecognitionLanguage::German => "德语",
+                RecognitionLanguage::Spanish => "西班牙语",
+                RecognitionLanguage::Italian => "意大利语",
+                RecognitionLanguage::Portuguese => "葡萄牙语",
+                RecognitionLanguage::Russian => "俄语",
+                RecognitionLanguage::Ukrainian => "乌克兰语",
+                RecognitionLanguage::Thai => "泰语",
+                RecognitionLanguage::Vietnamese => "越南语",
+                RecognitionLanguage::Arabic => "阿拉伯语",
+                RecognitionLanguage::Turkish => "土耳其语",
+                RecognitionLanguage::Indonesian => "印度尼西亚语",
+                RecognitionLanguage::Dutch => "荷兰语",
+                RecognitionLanguage::Polish => "波兰语",
+                RecognitionLanguage::Swedish => "瑞典语",
+                RecognitionLanguage::Danish => "丹麦语",
+                RecognitionLanguage::Norwegian => "挪威语",
+                RecognitionLanguage::Finnish => "芬兰语",
+                RecognitionLanguage::Hindi => "印地语",
+                RecognitionLanguage::Czech => "捷克语",
+                RecognitionLanguage::Romanian => "罗马尼亚语",
+                RecognitionLanguage::Malay => "马来语",
+            },
+        }
+    }
+
+    // ── Shortcuts page ────────────────────────────────────────────────────────
+
+    pub fn shortcuts_subtitle(self) -> &'static str {
+        self.pick(
+            "Edit shortcuts by changing settings.toml, or use the defaults below. Carbon hotkeys do not require Accessibility permission.",
+            "可通过编辑 settings.toml 自定义快捷键，或使用以下默认配置。基于 Carbon 实现的全局快捷键无需辅助功能权限。",
+        )
+    }
+
+    pub fn shortcut_capture_text(self) -> &'static str {
+        self.pick("Capture Text", "截取文字")
+    }
+
+    pub fn shortcut_capture_with_line_breaks(self) -> &'static str {
+        self.pick("Capture with Line Breaks", "截取文字（保留换行）")
+    }
+
+    pub fn shortcut_capture_without_line_breaks(self) -> &'static str {
+        self.pick("Capture without Line Breaks", "截取文字（合并段落）")
+    }
+
+    pub fn shortcut_capture_previous(self) -> &'static str {
+        self.pick("Capture Previous Selection", "重新截取上次区域")
+    }
+
+    pub fn shortcut_capture_qr(self) -> &'static str {
+        self.pick("Capture QR / Barcode", "识别二维码 / 条码")
+    }
+
+    pub fn shortcut_capture_with_speech(self) -> &'static str {
+        self.pick("Capture with Speech", "截取并朗读")
+    }
+
+    pub fn shortcut_toggle_additive(self) -> &'static str {
+        self.pick("Toggle Additive Clipboard", "切换叠加剪贴板")
+    }
+
+    pub fn shortcut_clear_additive(self) -> &'static str {
+        self.pick("Clear Additive Clipboard", "清空叠加剪贴板")
+    }
+
+    pub fn shortcut_stop_speaking(self) -> &'static str {
+        self.pick("Stop Speaking", "停止朗读")
+    }
+
+    pub fn shortcut_not_set(self) -> &'static str {
+        self.pick("Not set", "未设置")
+    }
+
+    pub fn config_file_label(self, path: &str) -> String {
+        match self {
+            Self::En => format!("Config file: {path}"),
+            Self::ZhHans => format!("配置文件：{path}"),
+        }
+    }
+
+    pub fn unknown_path(self) -> &'static str {
+        self.pick("(unknown)", "（未知）")
+    }
+
+    // ── About page ────────────────────────────────────────────────────────────
+
+    pub fn about_description(self) -> &'static str {
+        self.pick(
+            "A macOS-only, open-source OCR menu bar app inspired by TextSniper.",
+            "一款受 TextSniper 启发的 macOS 开源菜单栏 OCR 工具。",
+        )
+    }
+
+    pub fn about_stack(self) -> &'static str {
+        self.pick(
+            "Built with Rust, GPUI, ScreenCaptureKit, and Vision.",
+            "基于 Rust、GPUI、ScreenCaptureKit 与 Apple Vision 构建。",
+        )
+    }
+
+    pub fn about_license(self) -> &'static str {
+        self.pick("License: MIT", "开源协议：MIT")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_locale_tags() {
+        assert_eq!(locale_from_tag("zh-Hans-CN"), Locale::ZhHans);
+        assert_eq!(locale_from_tag("zh_CN.UTF-8"), Locale::ZhHans);
+        assert_eq!(locale_from_tag("zh-Hant-TW"), Locale::ZhHans);
+        assert_eq!(locale_from_tag("en-US"), Locale::En);
+        assert_eq!(locale_from_tag("ja-JP"), Locale::En);
+    }
+
+    #[test]
+    fn resolves_explicit_ui_language() {
+        assert_eq!(resolve_locale(UiLanguage::English), Locale::En);
+        assert_eq!(resolve_locale(UiLanguage::SimplifiedChinese), Locale::ZhHans);
+    }
+}

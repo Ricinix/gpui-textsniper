@@ -44,12 +44,17 @@ cd gpui-textsniper
 cargo build --release
 ```
 
-### App bundle
+### App bundle & DMG
 
 ```bash
 bash packaging/bundle.sh
 open "target/GPUI TextSniper.app"
+
+# Or build a drag-to-Applications .dmg installer
+bash packaging/dmg.sh
 ```
+
+Set `SIGN_IDENTITY="Your Certificate Name"` when running `bundle.sh` or `dmg.sh` to sign with a Keychain certificate (keeps Screen Recording permission stable across rebuilds).
 
 The bundle’s `Info.plist` sets `LSUIElement=true` and includes a Screen Recording usage description.
 

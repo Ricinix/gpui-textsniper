@@ -55,16 +55,14 @@ pub fn recognize_text(image: &CapturedImage, settings: &AppSettings) -> Result<V
 
     let auto =
         settings.auto_detect_language || settings.recognition_language == RecognitionLanguage::Auto;
-    if auto {
-        request.setAutomaticallyDetectsLanguage(true);
-    } else {
-        let ids = settings.recognition_language.vision_ids();
-        if !ids.is_empty() {
-            let ns: Vec<_> = ids.iter().map(|s| NSString::from_str(s)).collect();
-            let refs: Vec<&NSString> = ns.iter().map(|s| s.as_ref()).collect();
-            let arr = NSArray::from_slice(&refs);
-            request.setRecognitionLanguages(&arr);
-        }
+    request.setAutomaticallyDetectsLanguage(auto);
+
+    let ids = settings.recognition_language.vision_ids();
+    if !ids.is_empty() {
+        let ns: Vec<_> = ids.iter().map(|s| NSString::from_str(s)).collect();
+        let refs: Vec<&NSString> = ns.iter().map(|s| s.as_ref()).collect();
+        let arr = NSArray::from_slice(&refs);
+        request.setRecognitionLanguages(&arr);
     }
 
     if !settings.custom_words.is_empty() {

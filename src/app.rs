@@ -12,6 +12,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSString, NSURL};
 
 use crate::history::{CaptureKind, History};
+use crate::i18n;
 use crate::platform::{
     self, CaptureMode, CaptureOutcome, CapturedImage, HotkeyAction, MenuCommand, OverlaySession,
     SelectionRect,
@@ -40,6 +41,10 @@ impl Global for AppHandle {}
 impl AppHandle {
     fn settings(&self) -> AppSettings {
         self.state.lock().unwrap().settings.clone()
+    }
+
+    fn locale(&self) -> i18n::Locale {
+        i18n::resolve_locale(self.state.lock().unwrap().settings.ui_language)
     }
 }
 
@@ -173,7 +178,8 @@ fn dispatch_menu(cmd: MenuCommand, handle: &AppHandle, cx: &mut App) {
             if let Some(entry) = st.history.entries.iter().find(|e| e.id == id) {
                 platform::write_clipboard(&entry.text);
                 if st.settings.show_notification {
-                    platform::show_hud("Copied to Clipboard");
+                    let t = i18n::resolve_locale(st.settings.ui_language);
+                    platform::show_hud(t.hud_copied());
                 }
             }
         }
@@ -211,7 +217,7 @@ fn clear_additive(handle: &AppHandle) {
 fn begin_capture(mode: CaptureMode, handle: &AppHandle) {
     if let Err(err) = platform::ensure_screen_recording() {
         tracing::error!("{err}");
-        platform::show_hud("Screen Recording permission required");
+        platform::show_hud(handle.locale().hud_permission_required());
         platform::open_screen_recording_settings();
         return;
     }
@@ -220,7 +226,7 @@ fn begin_capture(mode: CaptureMode, handle: &AppHandle) {
 
 fn capture_previous(handle: &AppHandle, cx: &mut App) {
     let Some(rect) = handle.state.lock().unwrap().last_selection else {
-        platform::show_hud("No previous selection");
+        platform::show_hud(handle.locale().hud_no_previous_selection());
         return;
     };
     let h = handle.clone();
@@ -265,6 +271,7 @@ fn recognize(
 
 fn deliver(result: anyhow::Result<Recognized>, mode: CaptureMode, handle: &AppHandle) {
     let mut settings = handle.settings();
+    let t = i18n::resolve_locale(settings.ui_language);
     match mode {
         CaptureMode::TextKeepBreaks => settings.keep_line_breaks = true,
         CaptureMode::TextJoinLines => settings.keep_line_breaks = false,
@@ -277,14 +284,14 @@ fn deliver(result: anyhow::Result<Recognized>, mode: CaptureMode, handle: &AppHa
             mode,
             handle,
         ),
-        Ok(Recognized::Text(_)) => platform::show_hud("No text found"),
+        Ok(Recognized::Text(_)) => platform::show_hud(t.hud_no_text_found()),
         Ok(Recognized::Barcodes(codes)) if !codes.is_empty() => {
             finish_with_text(&codes.join("\n"), CaptureKind::Barcode, mode, handle)
         }
-        Ok(Recognized::Barcodes(_)) => platform::show_hud("No QR code or barcode found"),
+        Ok(Recognized::Barcodes(_)) => platform::show_hud(t.hud_no_barcode_found()),
         Err(err) => {
             tracing::error!("capture/recognition failed: {err:#}");
-            platform::show_hud("Recognition failed");
+            platform::show_hud(t.hud_recognition_failed());
         }
     }
 }
@@ -310,7 +317,8 @@ fn finish_with_text(text: &str, kind: CaptureKind, mode: CaptureMode, handle: &A
         platform::play_success_sound();
     }
     if settings.show_notification {
-        platform::show_hud("Copied to Clipboard");
+        let t = i18n::resolve_locale(settings.ui_language);
+        platform::show_hud(t.hud_copied());
     }
     if settings.text_to_speech || mode == CaptureMode::TextWithSpeech {
         platform::speak(text, settings.speech_rate);
@@ -338,7 +346,9 @@ fn open_image_file(handle: &AppHandle, cx: &mut App) {
     panel.setCanChooseFiles(true);
     panel.setCanChooseDirectories(false);
     panel.setAllowsMultipleSelection(false);
-    panel.setMessage(Some(&NSString::from_str("Choose an image to recognize")));
+    panel.setMessage(Some(&NSString::from_str(
+        handle.locale().open_image_prompt(),
+    )));
     #[allow(deprecated)]
     NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
     if panel.runModal() != NSModalResponseOK {
