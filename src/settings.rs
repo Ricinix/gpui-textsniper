@@ -12,6 +12,10 @@ use crate::ocr_layout::needs_space_between;
 /// does not waste cycles on a long OS preferred-language list.
 const MAX_SYSTEM_DEFAULT_LANGUAGES: usize = 4;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UiLanguage {
@@ -37,10 +41,20 @@ pub struct AppSettings {
     pub play_sound: bool,
     pub show_notification: bool,
     pub auto_open_links: bool,
+    /// Freeze the screen immediately when starting a region capture so tooltips,
+    /// dropdown menus, and videos stay still while dragging and OCR starts
+    /// immediately on mouse release.
+    #[serde(default = "default_true")]
+    pub freeze_screen_on_capture: bool,
     pub auto_detect_language: bool,
     /// Enable Vision's dictionary-based language correction. Disable when
     /// capturing source code, terminal logs, or exact symbols.
     pub uses_language_correction: bool,
+    /// Enable Vision's Fast recognition level for pure Latin captures.
+    /// Automatically falls back to Accurate whenever any non-Latin / CJK
+    /// language is active so Chinese/Japanese/Korean text is never garbled.
+    #[serde(default)]
+    pub fast_recognition_mode: bool,
     /// Legacy single-language setting kept for strict backward compatibility
     /// with existing `settings.toml` files.
     #[serde(deserialize_with = "deserialize_legacy_language")]
@@ -68,8 +82,10 @@ impl Default for AppSettings {
             play_sound: true,
             show_notification: true,
             auto_open_links: false,
+            freeze_screen_on_capture: true,
             auto_detect_language: true,
             uses_language_correction: true,
+            fast_recognition_mode: false,
             recognition_language: RecognitionLanguage::Auto,
             recognition_languages: Vec::new(),
             custom_words: Vec::new(),
@@ -340,6 +356,21 @@ impl RecognitionLanguage {
         self.vision_ids()
             .iter()
             .any(|id| supported_ids.iter().any(|s| s == id))
+    }
+
+    /// True ONLY for the 6 Latin languages supported by Apple Vision's
+    /// `VNRequestTextRecognitionLevel::Fast` mode (`en-US`, `fr-FR`, `de-DE`,
+    /// `es-ES`, `it-IT`, `pt-BR`).
+    pub fn supports_fast_mode(self) -> bool {
+        matches!(
+            self,
+            Self::English
+                | Self::French
+                | Self::German
+                | Self::Spanish
+                | Self::Italian
+                | Self::Portuguese
+        )
     }
 }
 
@@ -651,6 +682,29 @@ impl AppSettings {
         filter_vision_language_ids(&langs, supported_ids)
     }
 
+    /// Return `true` only when `fast_recognition_mode` is enabled AND every
+    /// effective recognition language belongs to the 6 Latin languages
+    /// supported by Vision's `Fast` mode (`en-US`, `fr-FR`, `de-DE`, `es-ES`,
+    /// `it-IT`, `pt-BR`). Any CJK or non-Latin language forces safe fallback
+    /// to `Accurate`.
+    pub fn should_use_fast_recognition_with_system(&self, system_tags: &[String]) -> bool {
+        if !self.fast_recognition_mode {
+            return false;
+        }
+        let effective = self.effective_recognition_languages_with_system(system_tags);
+        !effective.is_empty() && effective.iter().all(|l| l.supports_fast_mode())
+    }
+
+    /// Runtime variant of [`Self::should_use_fast_recognition_with_system`] using
+    /// the current OS preferred languages when uncustomized.
+    pub fn should_use_fast_recognition(&self) -> bool {
+        if !self.fast_recognition_mode {
+            return false;
+        }
+        let effective = self.effective_recognition_languages();
+        !effective.is_empty() && effective.iter().all(|l| l.supports_fast_mode())
+    }
+
     /// Join OCR lines into a paragraph when keep_line_breaks is off.
     pub fn format_text(&self, lines: &[String]) -> String {
         if self.keep_line_breaks {
@@ -659,6 +713,25 @@ impl AppSettings {
             join_as_paragraph(lines)
         }
     }
+}
+
+/// Parse user-entered custom vocabulary words separated by newlines or commas
+/// (ASCII `,` or fullwidth `，`), trimming whitespace and deduplicating while
+/// preserving order.
+pub fn parse_custom_words(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in raw.split(['\n', '\r', ',', '，']) {
+        let word = token.trim();
+        if !word.is_empty() && !out.iter().any(|existing: &String| existing == word) {
+            out.push(word.to_string());
+        }
+    }
+    out
+}
+
+/// Format saved custom vocabulary words for multi-line editing.
+pub fn format_custom_words(words: &[String]) -> String {
+    words.join("\n")
 }
 
 fn is_english_line_wrap_hyphen(prev: &str, next: &str) -> bool {
@@ -919,7 +992,12 @@ recognition_languages = ["simplified-chinese", "english", "japanese"]
     fn settings_toml_round_trip_preserves_new_fields() {
         let mut original = AppSettings::default();
         assert!(original.uses_language_correction);
+        assert!(original.freeze_screen_on_capture);
+        assert!(!original.fast_recognition_mode);
         original.uses_language_correction = false;
+        original.freeze_screen_on_capture = false;
+        original.fast_recognition_mode = true;
+        original.custom_words = vec!["GPUI".into(), "TextSniper".into()];
         original.set_recognition_languages(vec![
             RecognitionLanguage::CantoneseSimplified,
             RecognitionLanguage::English,
@@ -928,6 +1006,9 @@ recognition_languages = ["simplified-chinese", "english", "japanese"]
         let encoded = toml::to_string_pretty(&original).expect("serialize settings");
         let decoded: AppSettings = toml::from_str(&encoded).expect("deserialize settings");
         assert!(!decoded.uses_language_correction);
+        assert!(!decoded.freeze_screen_on_capture);
+        assert!(decoded.fast_recognition_mode);
+        assert_eq!(decoded.custom_words, vec!["GPUI", "TextSniper"]);
         assert_eq!(
             decoded.configured_languages(),
             vec![
@@ -939,5 +1020,97 @@ recognition_languages = ["simplified-chinese", "english", "japanese"]
             decoded.recognition_language,
             RecognitionLanguage::CantoneseSimplified
         );
+    }
+
+    #[test]
+    fn backward_compatible_p1_defaults_when_missing_from_old_settings_toml() {
+        let legacy: AppSettings = toml::from_str(
+            r#"
+keep_line_breaks = true
+recognition_language = "english"
+"#,
+        )
+        .unwrap();
+        assert!(legacy.freeze_screen_on_capture);
+        assert!(!legacy.fast_recognition_mode);
+        assert!(legacy.uses_language_correction);
+        assert!(legacy.custom_words.is_empty());
+    }
+
+    #[test]
+    fn fast_mode_safety_gate_only_allows_six_latin_languages() {
+        let allowed = [
+            RecognitionLanguage::English,
+            RecognitionLanguage::French,
+            RecognitionLanguage::German,
+            RecognitionLanguage::Spanish,
+            RecognitionLanguage::Italian,
+            RecognitionLanguage::Portuguese,
+        ];
+        for lang in RecognitionLanguage::CONCRETE {
+            assert_eq!(
+                lang.supports_fast_mode(),
+                allowed.contains(lang),
+                "unexpected fast mode support for {lang:?}"
+            );
+        }
+
+        // Disabled by default even for pure English.
+        let mut s = AppSettings::default();
+        s.set_recognition_languages(vec![RecognitionLanguage::English]);
+        assert!(!s.should_use_fast_recognition_with_system(&["en-US".into()]));
+
+        // Enabled for pure Latin languages.
+        s.fast_recognition_mode = true;
+        assert!(s.should_use_fast_recognition_with_system(&["zh-Hans-CN".into()]));
+        s.set_recognition_languages(vec![
+            RecognitionLanguage::English,
+            RecognitionLanguage::French,
+            RecognitionLanguage::German,
+            RecognitionLanguage::Spanish,
+            RecognitionLanguage::Italian,
+            RecognitionLanguage::Portuguese,
+        ]);
+        assert!(s.should_use_fast_recognition_with_system(&["zh-Hans-CN".into()]));
+
+        // Must force Accurate whenever CJK or non-Latin language is included.
+        for blocked in [
+            RecognitionLanguage::SimplifiedChinese,
+            RecognitionLanguage::TraditionalChinese,
+            RecognitionLanguage::CantoneseSimplified,
+            RecognitionLanguage::Japanese,
+            RecognitionLanguage::Korean,
+            RecognitionLanguage::Russian,
+            RecognitionLanguage::Dutch,
+            RecognitionLanguage::Arabic,
+        ] {
+            s.set_recognition_languages(vec![RecognitionLanguage::English, blocked]);
+            assert!(
+                !s.should_use_fast_recognition_with_system(&["en-US".into()]),
+                "Fast mode must fall back to Accurate when {blocked:?} is active"
+            );
+        }
+
+        // Automatic language mode on Chinese macOS must force Accurate.
+        s.set_recognition_languages(Vec::new());
+        assert!(!s.should_use_fast_recognition_with_system(&["zh-Hans-CN".into(), "en-US".into()]));
+        assert!(!s.should_use_fast_recognition_with_system(&["ja-JP".into()]));
+        // Automatic language mode on pure English/French macOS may use Fast.
+        assert!(s.should_use_fast_recognition_with_system(&["en-US".into()]));
+        assert!(s.should_use_fast_recognition_with_system(&["fr-FR".into(), "en-US".into()]));
+    }
+
+    #[test]
+    fn parses_and_formats_custom_words() {
+        let parsed = parse_custom_words("  GPUI, TextSniper，ScreenCaptureKit\nGPUI\n  \n  Ricinix , ");
+        assert_eq!(
+            parsed,
+            vec!["GPUI", "TextSniper", "ScreenCaptureKit", "Ricinix"]
+        );
+        assert_eq!(
+            format_custom_words(&parsed),
+            "GPUI\nTextSniper\nScreenCaptureKit\nRicinix"
+        );
+        assert!(parse_custom_words("  , \n ， ").is_empty());
     }
 }

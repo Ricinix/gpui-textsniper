@@ -1,13 +1,17 @@
-//! Menu-bar status item.
+//! Menu-bar status item with lazy `NSMenuDelegate::menuNeedsUpdate:` refresh.
+//!
+//! Captures and settings mutations only flip a lightweight dirty flag (`O(1)`,
+//! zero Objective-C allocations). The menu items are rebuilt on demand right
+//! when the user actually clicks the status bar icon.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSControlStateValueOff, NSControlStateValueOn, NSImage, NSMenu, NSMenuItem, NSStatusBar,
-    NSStatusItem,
+    NSControlStateValueOff, NSControlStateValueOn, NSImage, NSMenu, NSMenuDelegate, NSMenuItem,
+    NSStatusBar, NSStatusItem,
 };
 use objc2_foundation::NSString;
 
@@ -34,11 +38,19 @@ pub enum MenuCommand {
     Quit,
 }
 
+type MenuStateProvider = Box<dyn Fn() -> (AppSettings, Vec<CaptureEntry>)>;
+
+struct MenuIvars {
+    tx: RefCell<Option<async_channel::Sender<MenuCommand>>>,
+    provider: RefCell<Option<MenuStateProvider>>,
+    dirty: Cell<bool>,
+}
+
 define_class!(
     #[unsafe(super(objc2::runtime::NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "GtsnMenuTarget"]
-    #[ivars = RefCell<Option<async_channel::Sender<MenuCommand>>>]
+    #[ivars = MenuIvars]
     struct MenuTarget;
 
     impl MenuTarget {
@@ -47,11 +59,29 @@ define_class!(
             let tag: isize = unsafe { msg_send![sender, tag] };
             COMMANDS.with(|c| {
                 if let Some(cmd) = c.borrow().get(tag as usize).cloned()
-                    && let Some(tx) = self.ivars().borrow().as_ref()
+                    && let Some(tx) = self.ivars().tx.borrow().as_ref()
                 {
                     let _ = tx.try_send(cmd);
                 }
             });
+        }
+    }
+
+    unsafe impl NSObjectProtocol for MenuTarget {}
+
+    unsafe impl NSMenuDelegate for MenuTarget {
+        #[allow(non_snake_case)]
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn menuNeedsUpdate(&self, menu: &NSMenu) {
+            let needs_rebuild = self.ivars().dirty.get() || menu.numberOfItems() == 0;
+            if !needs_rebuild {
+                return;
+            }
+            if let Some(provider) = self.ivars().provider.borrow().as_ref() {
+                let (settings, recent) = provider();
+                populate_menu(self.mtm(), menu, self, &settings, &recent);
+                self.ivars().dirty.set(false);
+            }
         }
     }
 );
@@ -63,17 +93,25 @@ thread_local! {
 
 pub struct StatusItem {
     _item: Retained<NSStatusItem>,
-    _target: Retained<MenuTarget>,
+    _menu: Retained<NSMenu>,
+    target: Retained<MenuTarget>,
 }
 
 impl StatusItem {
+    /// Install the menu-bar icon with a lazy state provider queried only when
+    /// the menu opens after changes (`menuNeedsUpdate:`).
     pub fn install(
-        settings: &AppSettings,
-        recent: &[CaptureEntry],
+        provider: impl Fn() -> (AppSettings, Vec<CaptureEntry>) + 'static,
     ) -> async_channel::Receiver<MenuCommand> {
         let mtm = MainThreadMarker::new().expect("status item on main thread");
         let (tx, rx) = async_channel::unbounded();
-        let target = MenuTarget::alloc(mtm).set_ivars(RefCell::new(Some(tx.clone())));
+
+        let (initial_settings, initial_recent) = provider();
+        let target = MenuTarget::alloc(mtm).set_ivars(MenuIvars {
+            tx: RefCell::new(Some(tx)),
+            provider: RefCell::new(Some(Box::new(provider))),
+            dirty: Cell::new(false),
+        });
         let target: Retained<MenuTarget> = unsafe { msg_send![super(target), init] };
 
         let item = NSStatusBar::systemStatusBar().statusItemWithLength(-1.0);
@@ -90,201 +128,205 @@ impl StatusItem {
             }
         }
 
+        let menu =
+            NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("GPUI TextSniper"));
+        menu.setAutoenablesItems(false);
+        menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
+        populate_menu(mtm, &menu, &target, &initial_settings, &initial_recent);
+        item.setMenu(Some(&menu));
+
         let status = Self {
-            _item: item.clone(),
-            _target: target.clone(),
+            _item: item,
+            _menu: menu,
+            target,
         };
-        status.rebuild_menu(mtm, &item, &target, settings, recent);
         STATUS.with(|s| *s.borrow_mut() = Some(status));
         rx
     }
 
-    pub fn refresh(settings: &AppSettings, recent: &[CaptureEntry]) {
+    /// Mark the menu dirty so it rebuilds lazily on the next `menuNeedsUpdate:`
+    /// without doing any AppKit work during normal captures.
+    pub fn mark_dirty() {
         STATUS.with(|s| {
             if let Some(status) = s.borrow().as_ref() {
-                let mtm = MainThreadMarker::new().expect("main thread");
-                status.rebuild_menu(mtm, &status._item, &status._target, settings, recent);
+                status.target.ivars().dirty.set(true);
             }
         });
     }
+}
 
-    fn rebuild_menu(
-        &self,
-        mtm: MainThreadMarker,
-        item: &NSStatusItem,
-        target: &MenuTarget,
-        settings: &AppSettings,
-        recent: &[CaptureEntry],
-    ) {
-        COMMANDS.with(|c| c.borrow_mut().clear());
-        let t = i18n::resolve_locale(settings.ui_language);
-        let menu =
-            NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("GPUI TextSniper"));
-        menu.setAutoenablesItems(false);
+fn populate_menu(
+    mtm: MainThreadMarker,
+    menu: &NSMenu,
+    target: &MenuTarget,
+    settings: &AppSettings,
+    recent: &[CaptureEntry],
+) {
+    menu.removeAllItems();
+    COMMANDS.with(|c| c.borrow_mut().clear());
 
-        add_item(
-            mtm,
-            &menu,
-            target,
-            t.menu_capture_text(),
-            MenuCommand::CaptureText,
-            Some(&settings.hotkeys.capture_text.display()),
-            true,
-        );
-        add_item(
-            mtm,
-            &menu,
-            target,
-            t.menu_capture_qr(),
-            MenuCommand::CaptureQr,
-            settings
-                .hotkeys
-                .capture_qr
-                .as_ref()
-                .map(|h| h.display())
-                .as_deref(),
-            true,
-        );
-        add_item(
-            mtm,
-            &menu,
-            target,
-            t.menu_capture_previous(),
-            MenuCommand::CapturePrevious,
-            settings
-                .hotkeys
-                .capture_previous
-                .as_ref()
-                .map(|h| h.display())
-                .as_deref(),
-            true,
-        );
-        add_item(
-            mtm,
-            &menu,
-            target,
-            t.menu_open_image(),
-            MenuCommand::OpenImage,
-            None,
-            true,
-        );
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
+    let t = i18n::resolve_locale(settings.ui_language);
 
-        add_toggle(
-            mtm,
-            &menu,
-            target,
-            t.menu_keep_line_breaks(),
-            MenuCommand::ToggleKeepLineBreaks,
-            settings.keep_line_breaks,
-        );
-        add_toggle(
-            mtm,
-            &menu,
-            target,
-            t.menu_language_correction(),
-            MenuCommand::ToggleLanguageCorrection,
-            settings.uses_language_correction,
-        );
-        add_toggle(
-            mtm,
-            &menu,
-            target,
-            t.menu_additive_clipboard(),
-            MenuCommand::ToggleAdditive,
-            settings.additive_clipboard,
-        );
-        add_toggle(
-            mtm,
-            &menu,
-            target,
-            t.menu_text_to_speech(),
-            MenuCommand::ToggleSpeech,
-            settings.text_to_speech,
-        );
-        add_toggle(
-            mtm,
-            &menu,
-            target,
-            t.menu_play_sound(),
-            MenuCommand::ToggleSound,
-            settings.play_sound,
-        );
-        add_item(
-            mtm,
-            &menu,
-            target,
-            t.menu_clear_additive(),
-            MenuCommand::ClearAdditive,
-            None,
-            settings.additive_clipboard,
-        );
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
+    add_item(
+        mtm,
+        menu,
+        target,
+        t.menu_capture_text(),
+        MenuCommand::CaptureText,
+        Some(&settings.hotkeys.capture_text.display()),
+        true,
+    );
+    add_item(
+        mtm,
+        menu,
+        target,
+        t.menu_capture_qr(),
+        MenuCommand::CaptureQr,
+        settings
+            .hotkeys
+            .capture_qr
+            .as_ref()
+            .map(|h| h.display())
+            .as_deref(),
+        true,
+    );
+    add_item(
+        mtm,
+        menu,
+        target,
+        t.menu_capture_previous(),
+        MenuCommand::CapturePrevious,
+        settings
+            .hotkeys
+            .capture_previous
+            .as_ref()
+            .map(|h| h.display())
+            .as_deref(),
+        true,
+    );
+    add_item(
+        mtm,
+        menu,
+        target,
+        t.menu_open_image(),
+        MenuCommand::OpenImage,
+        None,
+        true,
+    );
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
 
-        if recent.is_empty() {
-            let empty = NSMenuItem::new(mtm);
-            empty.setTitle(&NSString::from_str(t.menu_no_recent()));
-            empty.setEnabled(false);
-            menu.addItem(&empty);
-        } else {
-            let header = NSMenuItem::new(mtm);
-            header.setTitle(&NSString::from_str(t.menu_recent()));
-            header.setEnabled(false);
-            menu.addItem(&header);
-            for entry in recent.iter().take(8) {
-                let preview = preview_text(&entry.text, t.empty_preview());
-                add_item(
-                    mtm,
-                    &menu,
-                    target,
-                    &preview,
-                    MenuCommand::CopyRecent(entry.id),
-                    None,
-                    true,
-                );
-            }
+    add_toggle(
+        mtm,
+        menu,
+        target,
+        t.menu_keep_line_breaks(),
+        MenuCommand::ToggleKeepLineBreaks,
+        settings.keep_line_breaks,
+    );
+    add_toggle(
+        mtm,
+        menu,
+        target,
+        t.menu_language_correction(),
+        MenuCommand::ToggleLanguageCorrection,
+        settings.uses_language_correction,
+    );
+    add_toggle(
+        mtm,
+        menu,
+        target,
+        t.menu_additive_clipboard(),
+        MenuCommand::ToggleAdditive,
+        settings.additive_clipboard,
+    );
+    add_toggle(
+        mtm,
+        menu,
+        target,
+        t.menu_text_to_speech(),
+        MenuCommand::ToggleSpeech,
+        settings.text_to_speech,
+    );
+    add_toggle(
+        mtm,
+        menu,
+        target,
+        t.menu_play_sound(),
+        MenuCommand::ToggleSound,
+        settings.play_sound,
+    );
+    add_item(
+        mtm,
+        menu,
+        target,
+        t.menu_clear_additive(),
+        MenuCommand::ClearAdditive,
+        None,
+        settings.additive_clipboard,
+    );
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+    if recent.is_empty() {
+        let empty = NSMenuItem::new(mtm);
+        empty.setTitle(&NSString::from_str(t.menu_no_recent()));
+        empty.setEnabled(false);
+        menu.addItem(&empty);
+    } else {
+        let header = NSMenuItem::new(mtm);
+        header.setTitle(&NSString::from_str(t.menu_recent()));
+        header.setEnabled(false);
+        menu.addItem(&header);
+        for entry in recent.iter().take(8) {
+            let preview = preview_text(&entry.text, t.empty_preview());
             add_item(
                 mtm,
-                &menu,
+                menu,
                 target,
-                t.menu_clear_history(),
-                MenuCommand::ClearHistory,
+                &preview,
+                MenuCommand::CopyRecent(entry.id),
                 None,
                 true,
             );
         }
-
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
         add_item(
             mtm,
-            &menu,
+            menu,
             target,
-            t.menu_screen_recording_settings(),
-            MenuCommand::OpenScreenRecordingSettings,
+            t.menu_clear_history(),
+            MenuCommand::ClearHistory,
             None,
             true,
         );
-        add_item(
-            mtm,
-            &menu,
-            target,
-            t.menu_settings(),
-            MenuCommand::OpenSettings,
-            Some(","),
-            true,
-        );
-        add_item(
-            mtm,
-            &menu,
-            target,
-            t.menu_quit(),
-            MenuCommand::Quit,
-            Some("q"),
-            true,
-        );
-
-        item.setMenu(Some(&menu));
     }
+
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    add_item(
+        mtm,
+        menu,
+        target,
+        t.menu_screen_recording_settings(),
+        MenuCommand::OpenScreenRecordingSettings,
+        None,
+        true,
+    );
+    add_item(
+        mtm,
+        menu,
+        target,
+        t.menu_settings(),
+        MenuCommand::OpenSettings,
+        Some(","),
+        true,
+    );
+    add_item(
+        mtm,
+        menu,
+        target,
+        t.menu_quit(),
+        MenuCommand::Quit,
+        Some("q"),
+        true,
+    );
 }
 
 fn preview_text(text: &str, empty_label: &str) -> String {

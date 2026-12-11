@@ -32,7 +32,6 @@ block2 = "0.6"
 futures = "0.3"
 gpui = "0.3"
 gpui_platform = { version = "0.3", default-features = false, features = ["font-kit"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "tiff", "webp"] }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSApplication",
@@ -82,10 +81,19 @@ objc2-core-graphics = { version = "0.3", default-features = false, features = [
     "CGImage",
     "CGColorSpace",
     "CGBitmapContext",
+    "CGContext",
     "CGDataProvider",
     "CGError",
     "CGDirectDisplay",
     "libc",
+    "std",
+] }
+objc2-core-image = { version = "0.3", default-features = false, features = [
+    "CIContext",
+    "CIFilter",
+    "CIImage",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
     "std",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
@@ -103,6 +111,13 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSURL",
     "NSThread",
     "NSValue",
+    "std",
+] }
+objc2-image-io = { version = "0.3", default-features = false, features = [
+    "CGImageDestination",
+    "CGImageProperties",
+    "CGImageSource",
+    "objc2-core-graphics",
     "std",
 ] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = [

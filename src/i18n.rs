@@ -256,6 +256,17 @@ impl Locale {
         self.pick("Open http(s) URLs found in text or QR payloads.", "自动打开识别文本或二维码中的 http(s) 链接。")
     }
 
+    pub fn freeze_screen_title(self) -> &'static str {
+        self.pick("Freeze Screen on Capture", "框选时冻结屏幕")
+    }
+
+    pub fn freeze_screen_subtitle(self) -> &'static str {
+        self.pick(
+            "Capture an instant snapshot before selecting to freeze tooltips, menus, and videos and eliminate post-drag capture wait.",
+            "按下截屏快捷键时立即定格当前画面，方便框选悬浮提示、下拉菜单与视频帧，松手即零等待识别。",
+        )
+    }
+
     pub fn launch_at_login_title(self) -> &'static str {
         self.pick("Launch at Login", "登录时启动")
     }
@@ -299,6 +310,78 @@ impl Locale {
             "Use Vision's lexicon to correct natural prose. Turn off for code, terminal logs, or exact symbols.",
             "使用 Vision 词典自动纠正自然语言文本；识别代码、终端日志或原始符号时建议关闭。",
         )
+    }
+
+    pub fn fast_mode_title(self) -> &'static str {
+        self.pick("Fast Mode (Latin Only)", "纯拉丁极速模式")
+    }
+
+    pub fn fast_mode_subtitle(self) -> &'static str {
+        self.pick(
+            "Use Vision's Fast level (~5–10× faster) when all active languages are among the 6 supported Latin languages (EN/FR/DE/ES/IT/PT). Automatically falls back to Accurate when CJK or other languages are active.",
+            "仅当有效语言全部属于 Vision 支持的 6 种拉丁语（英/法/德/西/意/葡）时启用极速模式；包含中日韩或其他语言时将自动安全回退高精度模式。",
+        )
+    }
+
+    pub fn fast_mode_status_active(self) -> &'static str {
+        self.pick(
+            "Active: using Vision Fast level (all effective languages are supported Latin languages).",
+            "已生效：当前有效语言均为拉丁语，正在使用 Vision 极速模式。",
+        )
+    }
+
+    pub fn fast_mode_status_fallback(self) -> &'static str {
+        self.pick(
+            "Safety fallback to Accurate: current language list includes CJK or non-Latin languages.",
+            "已自动安全回退高精度模式：当前语言列表包含中日韩或非拉丁语言。",
+        )
+    }
+
+    pub fn custom_words_title(self) -> &'static str {
+        self.pick("Custom Vocabulary", "自定义词库")
+    }
+
+    pub fn custom_words_subtitle(self) -> &'static str {
+        self.pick(
+            "Domain terms, identifiers, or proper nouns to boost Vision recognition. Separate words with new lines or commas.",
+            "添加专业术语、项目标识符或人名地名以辅助 Vision 识别。支持换行或逗号分隔。",
+        )
+    }
+
+    pub fn custom_words_placeholder(self) -> &'static str {
+        self.pick(
+            "Click here to type or paste words (e.g. TextSniper, GPUI, ScreenCaptureKit)…",
+            "点击此处输入或粘贴自定义词（例如 TextSniper、GPUI、ScreenCaptureKit）…",
+        )
+    }
+
+    pub fn custom_words_save(self) -> &'static str {
+        self.pick("Save Words", "保存词库")
+    }
+
+    pub fn custom_words_saved(self) -> &'static str {
+        self.pick("Saved", "已保存")
+    }
+
+    pub fn custom_words_clear(self) -> &'static str {
+        self.pick("Clear", "清空")
+    }
+
+    pub fn custom_words_paste(self) -> &'static str {
+        self.pick("Paste", "粘贴")
+    }
+
+    pub fn custom_words_count(self, n: usize) -> String {
+        match self {
+            Self::En => {
+                if n == 1 {
+                    "1 custom word".into()
+                } else {
+                    format!("{n} custom words")
+                }
+            }
+            Self::ZhHans => format!("共 {n} 个自定义词"),
+        }
     }
 
     pub fn auto_detect_language_title(self) -> &'static str {

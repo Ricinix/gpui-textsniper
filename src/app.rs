@@ -1,6 +1,7 @@
 //! Application orchestration: status item, hotkeys, capture → OCR → clipboard.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,6 +23,10 @@ use crate::ui;
 
 /// Delay after startup before silently warming up Apple Vision on a background thread.
 const VISION_WARMUP_DELAY: Duration = Duration::from_millis(1500);
+
+/// Prevents duplicate concurrent pre-overlay screen captures when a hotkey is
+/// pressed rapidly while Freeze-Screen snapshot capture is already in flight.
+static FREEZE_CAPTURE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 pub struct SharedState {
     pub settings: AppSettings,
@@ -67,8 +72,12 @@ pub fn start(cx: &mut App) {
     cx.set_global(handle.clone());
 
     let (menu_rx, hotkey_rx) = {
+        let state_for_menu = handle.state.clone();
+        let menu_rx = platform::StatusItem::install(move || {
+            let st = state_for_menu.lock().unwrap();
+            (st.settings.clone(), st.history.entries.clone())
+        });
         let st = handle.state.lock().unwrap();
-        let menu_rx = platform::StatusItem::install(&st.settings, &st.history.entries);
         let hub = platform::HotkeyHub::install();
         register_hotkeys(&st.settings);
         (menu_rx, hub.rx)
@@ -98,9 +107,14 @@ pub fn start(cx: &mut App) {
     let h = handle.clone();
     cx.spawn(async move |cx: &mut AsyncApp| {
         while let Ok(outcome) = overlay_rx.recv().await {
-            if let CaptureOutcome::Selected { rect, mode } = outcome {
+            if let CaptureOutcome::Selected {
+                rect,
+                mode,
+                frozen_image,
+            } = outcome
+            {
                 h.state.lock().unwrap().last_selection = Some(rect);
-                process_selection(rect, mode, &h, cx).await;
+                process_selection(rect, mode, frozen_image, &h, cx).await;
             }
         }
     })
@@ -114,6 +128,9 @@ pub fn start(cx: &mut App) {
             .spawn(async move {
                 if let Err(err) = platform::warmup_vision(&settings) {
                     tracing::debug!("Vision warmup failed (ignored): {err:#}");
+                }
+                if platform::has_screen_recording() {
+                    platform::prefetch_capture_filters();
                 }
             })
             .await;
@@ -171,8 +188,8 @@ fn collect_bindings(settings: &AppSettings) -> Vec<(HotkeyAction, Hotkey)> {
 
 fn dispatch_menu(cmd: MenuCommand, handle: &AppHandle, cx: &mut App) {
     match cmd {
-        MenuCommand::CaptureText => begin_capture(CaptureMode::Text, handle),
-        MenuCommand::CaptureQr => begin_capture(CaptureMode::Qr, handle),
+        MenuCommand::CaptureText => begin_capture(CaptureMode::Text, handle, cx),
+        MenuCommand::CaptureQr => begin_capture(CaptureMode::Qr, handle, cx),
         MenuCommand::CapturePrevious => capture_previous(handle, cx),
         MenuCommand::OpenImage => open_image_file(handle, cx),
         MenuCommand::ToggleKeepLineBreaks => {
@@ -201,7 +218,7 @@ fn dispatch_menu(cmd: MenuCommand, handle: &AppHandle, cx: &mut App) {
         }
         MenuCommand::ClearHistory => {
             handle.state.lock().unwrap().history.clear();
-            refresh_menu(handle);
+            mark_menu_dirty();
         }
         MenuCommand::OpenSettings => ui::open_settings(cx),
         MenuCommand::OpenScreenRecordingSettings => platform::open_screen_recording_settings(),
@@ -211,12 +228,16 @@ fn dispatch_menu(cmd: MenuCommand, handle: &AppHandle, cx: &mut App) {
 
 fn dispatch_hotkey(action: HotkeyAction, handle: &AppHandle, cx: &mut App) {
     match action {
-        HotkeyAction::CaptureText => begin_capture(CaptureMode::Text, handle),
-        HotkeyAction::CaptureWithLineBreaks => begin_capture(CaptureMode::TextKeepBreaks, handle),
-        HotkeyAction::CaptureWithoutLineBreaks => begin_capture(CaptureMode::TextJoinLines, handle),
+        HotkeyAction::CaptureText => begin_capture(CaptureMode::Text, handle, cx),
+        HotkeyAction::CaptureWithLineBreaks => {
+            begin_capture(CaptureMode::TextKeepBreaks, handle, cx)
+        }
+        HotkeyAction::CaptureWithoutLineBreaks => {
+            begin_capture(CaptureMode::TextJoinLines, handle, cx)
+        }
         HotkeyAction::CapturePrevious => capture_previous(handle, cx),
-        HotkeyAction::CaptureQr => begin_capture(CaptureMode::Qr, handle),
-        HotkeyAction::CaptureWithSpeech => begin_capture(CaptureMode::TextWithSpeech, handle),
+        HotkeyAction::CaptureQr => begin_capture(CaptureMode::Qr, handle, cx),
+        HotkeyAction::CaptureWithSpeech => begin_capture(CaptureMode::TextWithSpeech, handle, cx),
         HotkeyAction::ToggleAdditive => {
             mutate_settings(handle, |s| s.additive_clipboard = !s.additive_clipboard)
         }
@@ -230,14 +251,46 @@ fn clear_additive(handle: &AppHandle) {
     platform::clear_clipboard();
 }
 
-fn begin_capture(mode: CaptureMode, handle: &AppHandle) {
+fn begin_capture(mode: CaptureMode, handle: &AppHandle, cx: &mut App) {
     if let Err(err) = platform::ensure_screen_recording() {
         tracing::error!("{err}");
         platform::show_hud(handle.locale().hud_permission_required());
         platform::open_screen_recording_settings();
         return;
     }
-    OverlaySession::begin(mode, handle.overlay_tx.clone());
+    if OverlaySession::is_active() {
+        return;
+    }
+
+    if handle.settings().freeze_screen_on_capture {
+        if FREEZE_CAPTURE_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let tx = handle.overlay_tx.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let snapshots = cx
+                .background_executor()
+                .spawn(async move { platform::capture_all_displays() })
+                .await;
+            FREEZE_CAPTURE_IN_FLIGHT.store(false, Ordering::Release);
+            cx.update(|_| match snapshots {
+                Ok(frozen) => OverlaySession::begin_with_frozen(mode, tx, frozen),
+                Err(err) => {
+                    tracing::warn!(
+                        "freeze-screen capture failed ({err:#}); falling back to live overlay"
+                    );
+                    OverlaySession::begin(mode, tx);
+                    platform::prefetch_capture_filters();
+                }
+            });
+        })
+        .detach();
+    } else {
+        OverlaySession::begin(mode, handle.overlay_tx.clone());
+        // Pre-fetch SCContentFilter asynchronously while the user drags so
+        // post-release capture has 0ms enumeration overhead.
+        platform::prefetch_capture_filters();
+    }
 }
 
 fn capture_previous(handle: &AppHandle, cx: &mut App) {
@@ -247,7 +300,7 @@ fn capture_previous(handle: &AppHandle, cx: &mut App) {
     };
     let h = handle.clone();
     cx.spawn(async move |cx: &mut AsyncApp| {
-        process_selection(rect, CaptureMode::Text, &h, cx).await;
+        process_selection(rect, CaptureMode::Text, None, &h, cx).await;
     })
     .detach();
 }
@@ -260,6 +313,7 @@ enum Recognized {
 async fn process_selection(
     rect: SelectionRect,
     mode: CaptureMode,
+    frozen_image: Option<CapturedImage>,
     handle: &AppHandle,
     cx: &mut AsyncApp,
 ) {
@@ -267,7 +321,10 @@ async fn process_selection(
     let result = cx
         .background_executor()
         .spawn(async move {
-            let image = platform::capture_region(rect)?;
+            let image = match frozen_image {
+                Some(img) => img,
+                None => platform::capture_region(rect)?,
+            };
             recognize(&image, mode, &settings)
         })
         .await;
@@ -318,28 +375,31 @@ fn deliver(result: anyhow::Result<Recognized>, mode: CaptureMode, handle: &AppHa
 }
 
 fn finish_with_text(text: &str, kind: CaptureKind, mode: CaptureMode, handle: &AppHandle) {
-    let settings = {
+    // 1. Write clipboard immediately before any secondary work.
+    let (settings, clipboard_text) = {
         let mut st = handle.state.lock().unwrap();
-        if st.settings.additive_clipboard {
+        let out = if st.settings.additive_clipboard {
             if !st.additive_buffer.is_empty() {
                 st.additive_buffer.push('\n');
             }
             st.additive_buffer.push_str(text);
-            platform::write_clipboard(&st.additive_buffer);
+            st.additive_buffer.clone()
         } else {
-            platform::write_clipboard(text);
-        }
-        let limit = st.settings.recent_limit;
-        st.history.push(text.to_string(), kind, limit);
-        st.settings.clone()
+            text.to_string()
+        };
+        (st.settings.clone(), out)
     };
+    platform::write_clipboard(&clipboard_text);
 
-    if settings.play_sound {
-        platform::play_success_sound();
-    }
+    // 2. Show reusable HUD immediately for crisp user feedback.
     if settings.show_notification {
         let t = i18n::resolve_locale(settings.ui_language);
         platform::show_hud(t.hud_copied());
+    }
+
+    // 3. Secondary feedback (sound / speech / URLs).
+    if settings.play_sound {
+        platform::play_success_sound();
     }
     if settings.text_to_speech || mode == CaptureMode::TextWithSpeech {
         platform::speak(text, settings.speech_rate);
@@ -347,7 +407,16 @@ fn finish_with_text(text: &str, kind: CaptureKind, mode: CaptureMode, handle: &A
     if settings.auto_open_links {
         open_links_in_text(text);
     }
-    refresh_menu(handle);
+
+    // 4. Update in-memory history and schedule async atomic background disk write.
+    {
+        let mut st = handle.state.lock().unwrap();
+        let limit = st.settings.recent_limit;
+        st.history.push(text.to_string(), kind, limit);
+    }
+
+    // 5. Mark menu dirty (O(1)); actual NSMenu update happens lazily on click.
+    mark_menu_dirty();
 }
 
 fn open_links_in_text(text: &str) {
@@ -393,18 +462,13 @@ pub fn recognize_image_file(path: PathBuf, handle: &AppHandle, cx: &mut App) {
         let result = cx
             .background_executor()
             .spawn(async move {
-                let image = load_image(&path)?;
+                let image = platform::load_image_from_path(&path)?;
                 recognize(&image, CaptureMode::Text, &settings)
             })
             .await;
         cx.update(|_| deliver(result, CaptureMode::Text, &h));
     })
     .detach();
-}
-
-fn load_image(path: &Path) -> anyhow::Result<CapturedImage> {
-    let rgba = image::open(path)?.to_rgba8();
-    CapturedImage::from_rgba(rgba.width(), rgba.height(), rgba.as_raw())
 }
 
 pub fn mutate_settings(handle: &AppHandle, f: impl FnOnce(&mut AppSettings)) {
@@ -420,12 +484,11 @@ pub fn mutate_settings(handle: &AppHandle, f: impl FnOnce(&mut AppSettings)) {
     if before.launch_at_login != after.launch_at_login {
         platform::set_launch_at_login(after.launch_at_login);
     }
-    refresh_menu(handle);
+    mark_menu_dirty();
 }
 
-fn refresh_menu(handle: &AppHandle) {
-    let st = handle.state.lock().unwrap();
-    platform::StatusItem::refresh(&st.settings, &st.history.entries);
+fn mark_menu_dirty() {
+    platform::StatusItem::mark_dirty();
 }
 
 fn maybe_clear_additive_on_paste(handle: &AppHandle) {
