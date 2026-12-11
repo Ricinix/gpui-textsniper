@@ -1,48 +1,28 @@
-//! Launch-at-login via a Login Items–style open-at-login helper.
+//! Launch at login via `SMAppService.mainApp` (macOS 13+).
 //!
-//! Uses `SMAppService` when available (macOS 13+), otherwise opens System Settings.
+//! Registration only succeeds when running from a signed `.app` bundle; a bare
+//! `cargo run` binary is rejected by ServiceManagement.
 
-use objc2::runtime::AnyClass;
-use objc2::{msg_send, sel};
-use objc2_foundation::NSString;
+use objc2_service_management::SMAppService;
 
 pub fn set_launch_at_login(enabled: bool) -> bool {
-    // Prefer SMAppService.mainApp on Ventura+.
-    let Some(cls) = AnyClass::get("SMAppService") else {
-        open_login_items_settings();
-        return false;
-    };
-    unsafe {
-        let service: *mut objc2::runtime::AnyObject = msg_send![cls, mainApp];
-        if service.is_null() {
-            open_login_items_settings();
-            return false;
-        }
+    let service = unsafe { SMAppService::mainAppService() };
+    let result = unsafe {
         if enabled {
-            // registerAndReturnError:
-            let mut err: *mut objc2::runtime::AnyObject = std::ptr::null_mut();
-            let ok: bool = msg_send![service, registerAndReturnError: &mut err];
-            if !ok {
-                tracing::warn!("SMAppService register failed");
-                open_login_items_settings();
-            }
-            ok
+            service.registerAndReturnError()
         } else {
-            let mut err: *mut objc2::runtime::AnyObject = std::ptr::null_mut();
-            let ok: bool = msg_send![service, unregisterAndReturnError: &mut err];
-            ok
+            service.unregisterAndReturnError()
+        }
+    };
+    match result {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(
+                "SMAppService {} failed: {}",
+                if enabled { "register" } else { "unregister" },
+                err.localizedDescription()
+            );
+            false
         }
     }
-}
-
-fn open_login_items_settings() {
-    let url =
-        NSString::from_str("x-apple.systempreferences:com.apple.LoginItems-Settings.extension");
-    unsafe {
-        let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
-        if let Some(nsurl) = objc2_foundation::NSURL::URLWithString(&url) {
-            let _ = workspace.openURL(&nsurl);
-        }
-    }
-    let _ = sel!(openURL:);
 }

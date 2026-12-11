@@ -2,10 +2,13 @@
 
 use std::cell::RefCell;
 
-use objc2::rc::{Allocated, Retained};
-use objc2::runtime::{AnyObject, Sel};
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSMenu, NSMenuItem, NSStatusBar, NSStatusItem};
+use objc2_app_kit::{
+    NSControlStateValueOff, NSControlStateValueOn, NSImage, NSMenu, NSMenuItem, NSStatusBar,
+    NSStatusItem,
+};
 use objc2_foundation::NSString;
 
 use crate::history::CaptureEntry;
@@ -41,10 +44,10 @@ define_class!(
         fn item_clicked(&self, sender: &AnyObject) {
             let tag: isize = unsafe { msg_send![sender, tag] };
             COMMANDS.with(|c| {
-                if let Some(cmd) = c.borrow().get(tag as usize).cloned() {
-                    if let Some(tx) = self.ivars().borrow().as_ref() {
-                        let _ = tx.try_send(cmd);
-                    }
+                if let Some(cmd) = c.borrow().get(tag as usize).cloned()
+                    && let Some(tx) = self.ivars().borrow().as_ref()
+                {
+                    let _ = tx.try_send(cmd);
                 }
             });
         }
@@ -59,7 +62,6 @@ thread_local! {
 pub struct StatusItem {
     _item: Retained<NSStatusItem>,
     _target: Retained<MenuTarget>,
-    tx: async_channel::Sender<MenuCommand>,
 }
 
 impl StatusItem {
@@ -76,18 +78,11 @@ impl StatusItem {
         if let Some(button) = item.button(mtm) {
             let name = NSString::from_str("text.viewfinder");
             let desc = NSString::from_str("GPUI TextSniper");
-            let image: Option<Retained<AnyObject>> = unsafe {
-                msg_send![
-                    objc2::runtime::AnyClass::get("NSImage").unwrap(),
-                    imageWithSystemSymbolName: &*name,
-                    accessibilityDescription: &*desc
-                ]
-            };
-            if let Some(image) = image {
-                unsafe {
-                    let _: () = msg_send![&*image, setTemplate: true];
-                    let _: () = msg_send![&*button, setImage: &*image];
-                }
+            if let Some(image) =
+                NSImage::imageWithSystemSymbolName_accessibilityDescription(&name, Some(&desc))
+            {
+                image.setTemplate(true);
+                button.setImage(Some(&image));
             } else {
                 button.setTitle(&NSString::from_str("OCR"));
             }
@@ -96,7 +91,6 @@ impl StatusItem {
         let status = Self {
             _item: item.clone(),
             _target: target.clone(),
-            tx: tx.clone(),
         };
         status.rebuild_menu(mtm, &item, &target, settings, recent);
         STATUS.with(|s| *s.borrow_mut() = Some(status));
@@ -279,7 +273,6 @@ impl StatusItem {
         );
 
         item.setMenu(Some(&menu));
-        let _ = &self.tx;
     }
 }
 
@@ -302,9 +295,9 @@ fn add_toggle(
 ) {
     let item = add_item_inner(mtm, target, title, command, None, true);
     item.setState(if on {
-        objc2_app_kit::NSControlStateValue::on
+        NSControlStateValueOn
     } else {
-        objc2_app_kit::NSControlStateValue::off
+        NSControlStateValueOff
     });
     menu.addItem(&item);
 }
@@ -352,14 +345,4 @@ fn add_item_inner(
     item.setTag(tag as isize);
     item.setEnabled(enabled);
     item
-}
-
-#[allow(dead_code)]
-unsafe fn _alloc_any() -> Allocated<AnyObject> {
-    msg_send![objc2::runtime::AnyClass::get("NSObject").unwrap(), alloc]
-}
-
-#[allow(dead_code)]
-fn _sel() -> Sel {
-    sel!(itemClicked:)
 }

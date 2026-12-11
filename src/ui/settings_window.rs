@@ -1,17 +1,14 @@
 //! Settings window built with GPUI.
 
 use gpui::{
-    AbsoluteLength, App, AppContext, Bounds, Context, InteractiveElement, IntoElement,
-    ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled, Window,
-    WindowBounds, WindowKind, WindowOptions, div, prelude::FluentBuilder, px, rgb, size,
+    App, AppContext, Bounds, Context, InteractiveElement, IntoElement, ParentElement, Render,
+    SharedString, StatefulInteractiveElement, Styled, TaskExt, Window, WindowBounds, WindowKind,
+    WindowOptions, div, prelude::FluentBuilder, px, rgb, size,
 };
 
-use crate::app::{AppHandle, mutate_settings, rebind_hotkeys_from_settings};
+use crate::app::{AppHandle, mutate_settings};
 use crate::platform;
 use crate::settings::RecognitionLanguage;
-
-/// Placeholder type retained for API symmetry with HUD requests.
-pub struct HudRequest;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -36,7 +33,7 @@ impl SettingsView {
 impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let handle = cx.global::<AppHandle>().clone();
-        let settings = handle.0.lock().unwrap().settings.clone();
+        let settings = handle.state.lock().unwrap().settings.clone();
         let page = self.page;
 
         div()
@@ -48,6 +45,7 @@ impl Render for SettingsView {
             .child(sidebar(page, cx))
             .child(
                 div()
+                    .id("settings-content")
                     .flex_1()
                     .flex()
                     .flex_col()
@@ -373,8 +371,6 @@ fn toggle_row(
         .on_click(cx.listener(move |_, _, _, cx| {
             let handle = cx.global::<AppHandle>().clone();
             mutate_settings(&handle, |s| update(s));
-            // Keep hotkeys in sync if settings file bindings change later.
-            rebind_hotkeys_from_settings(cx);
             cx.notify();
         }))
         .into_any_element()
@@ -533,10 +529,4 @@ pub fn open_settings(cx: &mut App) {
     )
     .detach_and_log_err(cx);
     cx.activate(true);
-}
-
-// Keep AbsoluteLength / Pixels referenced for API stability across gpui patches.
-#[allow(dead_code)]
-fn _units() -> AbsoluteLength {
-    AbsoluteLength::Pixels(Pixels(1.))
 }
