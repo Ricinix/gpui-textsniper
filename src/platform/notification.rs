@@ -6,18 +6,44 @@ use std::time::{Duration, Instant};
 use objc2::rc::Retained;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSFloatingWindowLevel, NSFont, NSScreen, NSSound, NSTextAlignment,
-    NSTextField, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSFloatingWindowLevel, NSFont,
+    NSFontWeightMedium, NSImage, NSImageSymbolConfiguration, NSImageView, NSScreen, NSSound,
+    NSTextField, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+    NSVisualEffectView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
 const HUD_DURATION: Duration = Duration::from_millis(1200);
-const HUD_HEIGHT: f64 = 64.0;
-const HUD_MIN_WIDTH: f64 = 260.0;
+const HUD_HEIGHT: f64 = 44.0;
+const HUD_PADDING: f64 = 16.0;
+const ICON_SIZE: f64 = 22.0;
+const ICON_GAP: f64 = 7.0;
 const HUD_MAX_WIDTH: f64 = 440.0;
+
+pub enum HudKind {
+    Success,
+    Info,
+    Warning,
+    Error,
+}
+
+impl HudKind {
+    fn symbol(self) -> (&'static str, Retained<NSColor>) {
+        match self {
+            Self::Success => ("checkmark.circle.fill", NSColor::systemGreenColor()),
+            Self::Info => ("info.circle.fill", NSColor::systemBlueColor()),
+            Self::Warning => (
+                "exclamationmark.triangle.fill",
+                NSColor::systemOrangeColor(),
+            ),
+            Self::Error => ("xmark.circle.fill", NSColor::systemRedColor()),
+        }
+    }
+}
 
 struct HudState {
     window: Retained<NSWindow>,
+    icon: Retained<NSImageView>,
     label: Retained<NSTextField>,
     expires_at: Option<Instant>,
 }
@@ -32,9 +58,7 @@ pub fn play_success_sound() {
     }
 }
 
-fn hud_frame_for_message(message: &str, mtm: MainThreadMarker) -> NSRect {
-    let char_count = message.chars().count() as f64;
-    let width = (char_count * 12.0 + 48.0).clamp(HUD_MIN_WIDTH, HUD_MAX_WIDTH);
+fn hud_frame(width: f64, mtm: MainThreadMarker) -> NSRect {
     let (ox, oy) = match NSScreen::mainScreen(mtm) {
         Some(screen) => {
             let f = screen.visibleFrame();
@@ -45,10 +69,14 @@ fn hud_frame_for_message(message: &str, mtm: MainThreadMarker) -> NSRect {
         }
         None => (200.0, 200.0),
     };
-    NSRect::new(NSPoint::new(ox, oy), NSSize::new(width, HUD_HEIGHT))
+    NSRect::new(
+        NSPoint::new(ox.round(), oy.round()),
+        NSSize::new(width, HUD_HEIGHT),
+    )
 }
 
-fn create_reusable_hud(initial_frame: NSRect, mtm: MainThreadMarker) -> Option<HudState> {
+fn create_reusable_hud(mtm: MainThreadMarker) -> Option<HudState> {
+    let initial_frame = NSRect::new(NSPoint::ZERO, NSSize::new(HUD_MAX_WIDTH, HUD_HEIGHT));
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
@@ -71,26 +99,41 @@ fn create_reusable_hud(initial_frame: NSRect, mtm: MainThreadMarker) -> Option<H
             | NSWindowCollectionBehavior::Stationary,
     );
 
+    // Clip the entire effect, including AppKit's material edge, to the capsule.
     let content = window.contentView()?;
     content.setWantsLayer(true);
     if let Some(layer) = content.layer() {
-        let bg = NSColor::colorWithCalibratedRed_green_blue_alpha(0.12, 0.12, 0.14, 0.92);
-        layer.setBackgroundColor(Some(&bg.CGColor()));
-        layer.setCornerRadius(12.0);
+        layer.setCornerRadius(HUD_HEIGHT / 2.0);
+        layer.setMasksToBounds(true);
     }
+    let backdrop = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), initial_frame);
+    backdrop.setMaterial(NSVisualEffectMaterial::Popover);
+    backdrop.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    backdrop.setState(NSVisualEffectState::Active);
+    backdrop.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+    content.addSubview(&backdrop);
+
+    let weight = unsafe { NSFontWeightMedium };
+    let icon = NSImageView::initWithFrame(
+        NSImageView::alloc(mtm),
+        NSRect::new(
+            NSPoint::new(HUD_PADDING, (HUD_HEIGHT - ICON_SIZE) / 2.0),
+            NSSize::new(ICON_SIZE, ICON_SIZE),
+        ),
+    );
+    icon.setSymbolConfiguration(Some(
+        &NSImageSymbolConfiguration::configurationWithPointSize_weight(17.0, weight),
+    ));
+    content.addSubview(&icon);
 
     let label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-    label.setFrame(NSRect::new(
-        NSPoint::new(12.0, 20.0),
-        NSSize::new(initial_frame.size.width - 24.0, 24.0),
-    ));
-    label.setAlignment(NSTextAlignment::Center);
-    label.setFont(Some(&NSFont::boldSystemFontOfSize(14.0)));
-    label.setTextColor(Some(&NSColor::whiteColor()));
+    label.setFont(Some(&NSFont::systemFontOfSize_weight(14.0, weight)));
+    label.setTextColor(Some(&NSColor::labelColor()));
     content.addSubview(&label);
 
     Some(HudState {
         window,
+        icon,
         label,
         expires_at: None,
     })
@@ -98,27 +141,40 @@ fn create_reusable_hud(initial_frame: NSRect, mtm: MainThreadMarker) -> Option<H
 
 /// Show (or update) the single reusable HUD window without allocating or
 /// destroying `NSWindow` / `NSTextField` objects on every recognition.
-pub fn show_hud(message: &str) {
+pub fn show_hud(kind: HudKind, message: &str) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    let frame = hud_frame_for_message(message, mtm);
-
     HUD.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.is_none() {
-            *slot = create_reusable_hud(frame, mtm);
+            *slot = create_reusable_hud(mtm);
         }
-        if let Some(state) = slot.as_mut() {
-            state.label.setStringValue(&NSString::from_str(message));
-            state.label.setFrame(NSRect::new(
-                NSPoint::new(12.0, 20.0),
-                NSSize::new(frame.size.width - 24.0, 24.0),
-            ));
-            state.window.setFrame_display(frame, true);
-            state.window.orderFrontRegardless();
-            state.expires_at = Some(Instant::now() + HUD_DURATION);
-        }
+        let Some(state) = slot.as_mut() else { return };
+        let (symbol, tint) = kind.symbol();
+        let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str(symbol),
+            None,
+        );
+        state.icon.setImage(image.as_deref());
+        state.icon.setContentTintColor(Some(&tint));
+        state.label.setStringValue(&NSString::from_str(message));
+
+        let text_x = HUD_PADDING
+            + if image.is_some() {
+                ICON_SIZE + ICON_GAP
+            } else {
+                0.0
+            };
+        let size = state.label.intrinsicContentSize();
+        let width = (text_x + size.width.ceil() + HUD_PADDING).min(HUD_MAX_WIDTH);
+        state.label.setFrame(NSRect::new(
+            NSPoint::new(text_x, ((HUD_HEIGHT - size.height) / 2.0).round()),
+            NSSize::new(width - text_x - HUD_PADDING, size.height),
+        ));
+        state.window.setFrame_display(hud_frame(width, mtm), true);
+        state.window.orderFrontRegardless();
+        state.expires_at = Some(Instant::now() + HUD_DURATION);
     });
 }
 

@@ -15,8 +15,8 @@ use objc2_foundation::{NSString, NSURL};
 use crate::history::{CaptureKind, History};
 use crate::i18n;
 use crate::platform::{
-    self, CaptureMode, CaptureOutcome, CapturedImage, HotkeyAction, MenuCommand, OverlaySession,
-    SelectionRect,
+    self, CaptureMode, CaptureOutcome, CapturedImage, HotkeyAction, HudKind, MenuCommand,
+    OverlaySession, SelectionRect,
 };
 use crate::settings::{AppSettings, Hotkey};
 use crate::ui;
@@ -218,7 +218,7 @@ fn dispatch_menu(cmd: MenuCommand, handle: &AppHandle, cx: &mut App) {
                 platform::write_clipboard(&entry.text);
                 if st.settings.show_notification {
                     let t = i18n::resolve_locale(st.settings.ui_language);
-                    platform::show_hud(t.hud_copied());
+                    platform::show_hud(HudKind::Success, t.hud_copied());
                 }
             }
         }
@@ -260,7 +260,7 @@ fn clear_additive(handle: &AppHandle) {
 fn begin_capture(mode: CaptureMode, handle: &AppHandle, cx: &mut App) {
     if let Err(err) = platform::ensure_screen_recording() {
         tracing::error!("{err}");
-        platform::show_hud(handle.locale().hud_permission_required());
+        platform::show_hud(HudKind::Warning, handle.locale().hud_permission_required());
         platform::open_screen_recording_settings();
         return;
     }
@@ -301,7 +301,7 @@ fn begin_capture(mode: CaptureMode, handle: &AppHandle, cx: &mut App) {
 
 fn capture_previous(handle: &AppHandle, cx: &mut App) {
     let Some(rect) = handle.state.lock().unwrap().last_selection else {
-        platform::show_hud(handle.locale().hud_no_previous_selection());
+        platform::show_hud(HudKind::Info, handle.locale().hud_no_previous_selection());
         return;
     };
     let h = handle.clone();
@@ -368,14 +368,14 @@ fn deliver(result: anyhow::Result<Recognized>, mode: CaptureMode, handle: &AppHa
             mode,
             handle,
         ),
-        Ok(Recognized::Text(_)) => platform::show_hud(t.hud_no_text_found()),
+        Ok(Recognized::Text(_)) => platform::show_hud(HudKind::Info, t.hud_no_text_found()),
         Ok(Recognized::Barcodes(codes)) if !codes.is_empty() => {
             finish_with_text(&codes.join("\n"), CaptureKind::Barcode, mode, handle)
         }
-        Ok(Recognized::Barcodes(_)) => platform::show_hud(t.hud_no_barcode_found()),
+        Ok(Recognized::Barcodes(_)) => platform::show_hud(HudKind::Info, t.hud_no_barcode_found()),
         Err(err) => {
             tracing::error!("capture/recognition failed: {err:#}");
-            platform::show_hud(t.hud_recognition_failed());
+            platform::show_hud(HudKind::Error, t.hud_recognition_failed());
         }
     }
 }
@@ -400,7 +400,7 @@ fn finish_with_text(text: &str, kind: CaptureKind, mode: CaptureMode, handle: &A
     // 2. Show reusable HUD immediately for crisp user feedback.
     if settings.show_notification {
         let t = i18n::resolve_locale(settings.ui_language);
-        platform::show_hud(t.hud_copied());
+        platform::show_hud(HudKind::Success, t.hud_copied());
     }
 
     // 3. Secondary feedback (sound / speech / URLs).

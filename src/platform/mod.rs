@@ -21,7 +21,7 @@ pub use capture::{
 pub use clipboard::{clear_clipboard, read_clipboard, write_clipboard};
 pub use hotkeys::{HotkeyAction, HotkeyHub};
 pub use login_item::set_launch_at_login;
-pub use notification::{play_success_sound, show_hud};
+pub use notification::{HudKind, play_success_sound, show_hud};
 pub use ocr::{
     LOW_CONFIDENCE_THRESHOLD, OcrPassResult, average_confidence, pick_better_ocr_result,
     recognize_text, recognize_text_raw, recognize_text_raw_with_metrics,
