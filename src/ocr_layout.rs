@@ -10,13 +10,9 @@
 //! segments using CJK/Latin spacing rules or `\t` for tabular gaps, and
 //! preserves paragraph blank lines.
 
-/// Minimum vertical overlap ratio (against the shorter box) to treat two boxes
-/// as belonging to the same visual line.
-const LINE_OVERLAP_THRESHOLD: f64 = 0.5;
-
-/// Maximum vertical center distance (relative to the shorter box height) to
-/// merge two boxes onto the same visual line.
-const LINE_CENTER_DIFF_RATIO: f64 = 0.5;
+/// Similar-height fragments must share a row center. Allow small punctuation
+/// to sit near the top or bottom of a taller neighbor.
+const LINE_CENTER_DIFF_RATIO: f64 = 0.38;
 
 /// Horizontal gap (relative to reference line height) beyond which two boxes on
 /// the same visual line are separated with a tab (`\t`) instead of a space.
@@ -26,13 +22,8 @@ const TAB_GAP_RATIO: f64 = 1.6;
 /// treated as visually touching (no space inserted).
 const TOUCHING_GAP_RATIO: f64 = 0.12;
 
-/// Vertical gap multiplier over the baseline line gap required to emit a blank
-/// paragraph separator line.
-const PARAGRAPH_GAP_MULTIPLIER: f64 = 1.6;
-
-/// Minimum vertical gap (relative to median line height) required to emit a
-/// blank paragraph separator line when there are 3+ lines.
-const PARAGRAPH_MIN_HEIGHT_RATIO: f64 = 0.8;
+/// A skipped row roughly doubles the distance between successive line centers.
+const PARAGRAPH_PITCH_RATIO: f64 = 1.6;
 
 /// Minimum vertical gap (relative to median line height) required to emit a
 /// blank paragraph separator line when there are exactly 2 lines.
@@ -79,7 +70,6 @@ impl TextObservation {
 #[derive(Debug, Clone)]
 struct TextBox {
     text: String,
-    #[allow(dead_code)]
     confidence: f32,
     x_left: f64,
     x_right: f64,
@@ -92,7 +82,10 @@ struct TextBox {
 
 impl TextBox {
     fn from_vision(obs: &TextObservation, image_width: f64, image_height: f64) -> Option<Self> {
-        let trimmed = obs.text.trim();
+        // Zero-width separators/BOM sometimes survive OCR and break pasted
+        // identifiers. Keep joiners and variation selectors used in real glyphs.
+        let text = obs.text.replace(['\u{200b}', '\u{feff}'], "");
+        let trimmed = text.trim();
         if trimmed.is_empty() {
             return None;
         }
@@ -104,7 +97,7 @@ impl TextBox {
         };
         let width = obs.width.max(0.0) * scale_w;
         let height = obs.height.max(0.0) * scale_h;
-        if height <= 0.0 {
+        if width <= 0.0 || height <= 0.0 {
             return None;
         }
         let x_left = obs.x * scale_w;
@@ -125,6 +118,68 @@ impl TextBox {
             y_center,
         })
     }
+
+    fn is_duplicate_of(&self, other: &Self) -> bool {
+        let dy = self.y_bottom.min(other.y_bottom) - self.y_top.max(other.y_top);
+        let dx = self.x_right.min(other.x_right) - self.x_left.max(other.x_left);
+        // Require near-coincidence on BOTH axes. Equal strings alone are
+        // common in lists, adjacent table cells and consecutive code lines.
+        if dy < 0.8 * self.height.max(other.height) || dx < 0.8 * self.width {
+            return false;
+        }
+        if dx >= 0.8 * other.width {
+            return self.text == other.text || other.confidence - self.confidence >= 0.25;
+        }
+        // A word can also be detected separately inside its full line.
+        dx >= 0.95 * self.width && other.text.contains(&self.text)
+    }
+}
+
+/// Resolve duplicate detections before they can turn into separate rows.
+/// Only suppress a conflicting reading when the same area has a clear winner.
+fn clean_boxes(mut boxes: Vec<TextBox>) -> Vec<TextBox> {
+    boxes.sort_by(|a, b| {
+        b.confidence
+            .total_cmp(&a.confidence)
+            .then_with(|| b.width.total_cmp(&a.width))
+            .then_with(|| a.y_top.total_cmp(&b.y_top))
+    });
+    let mut kept: Vec<TextBox> = Vec::with_capacity(boxes.len());
+    for b in boxes {
+        if !kept.iter().any(|other| b.is_duplicate_of(other)) {
+            kept.push(b);
+        }
+    }
+
+    // Small dots, borders and cursors can become standalone OCR lines. Only
+    // discard tiny, uncertain marks well away from any plausible text run.
+    let heights: Vec<_> = kept
+        .iter()
+        .filter(|b| b.confidence >= 0.5)
+        .map(|b| b.height)
+        .collect();
+    let typical = lower_median(&heights);
+    let mut i = 0;
+    while i < kept.len() {
+        let b = &kept[i];
+        if b.confidence <= 0.3
+            && b.height < 0.55 * typical
+            && b.width < 0.55 * typical
+            && b.text.chars().count() == 1
+            && !b.text.chars().any(char::is_alphanumeric)
+            && !kept.iter().any(|other| {
+                other.height >= 0.55 * typical
+                    && (b.y_center - other.y_center).abs() <= 0.65 * other.height
+                    && b.x_left <= other.x_right + other.height
+                    && b.x_right >= other.x_left - other.height
+            })
+        {
+            kept.swap_remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    kept
 }
 
 #[derive(Debug, Clone)]
@@ -152,12 +207,16 @@ impl VisualLine {
     }
 
     fn push(&mut self, b: TextBox) {
+        // A detached period or superscript must not shift the next row or
+        // change the measured line spacing. Larger fragments are placed first.
+        if b.height >= 0.6 * self.boxes[0].height {
+            let n = (self.boxes.len() + 1) as f64;
+            self.y_top += (b.y_top - self.y_top) / n;
+            self.y_bottom += (b.y_bottom - self.y_bottom) / n;
+            self.y_center += (b.y_center - self.y_center) / n;
+            self.avg_height += (b.height - self.avg_height) / n;
+        }
         self.boxes.push(b);
-        let n = self.boxes.len() as f64;
-        self.y_top = self.boxes.iter().map(|x| x.y_top).sum::<f64>() / n;
-        self.y_bottom = self.boxes.iter().map(|x| x.y_bottom).sum::<f64>() / n;
-        self.y_center = self.boxes.iter().map(|x| x.y_center).sum::<f64>() / n;
-        self.avg_height = self.boxes.iter().map(|x| x.height).sum::<f64>() / n;
     }
 
     fn x_left(&self) -> f64 {
@@ -179,29 +238,22 @@ impl VisualLine {
     }
 
     fn can_accept(&self, candidate: &TextBox) -> Option<f64> {
-        // Prevent tightly stacked consecutive lines from collapsing into one
-        // line when their boxes share the same horizontal span.
+        let center_diff = (self.y_center - candidate.y_center).abs();
+        let min_h = self.avg_height.min(candidate.height);
+        let max_h = self.avg_height.max(candidate.height);
+        // Accommodate different font sizes on the same baseline. For similar
+        // sizes, vertical overlap alone would merge staggered, tightly set rows.
+        if center_diff > LINE_CENTER_DIFF_RATIO * min_h + 0.5 * (max_h - min_h) {
+            return None;
+        }
         for existing in &self.boxes {
-            let h_overlap =
-                (existing.x_right.min(candidate.x_right) - existing.x_left.max(candidate.x_left))
-                    .max(0.0);
-            let min_w = existing.width.min(candidate.width).max(1e-6);
-            if h_overlap / min_w >= 0.5 {
+            let overlap =
+                existing.x_right.min(candidate.x_right) - existing.x_left.max(candidate.x_left);
+            if overlap >= 0.5 * existing.width.min(candidate.width) {
                 return None;
             }
         }
-
-        let v_overlap = (self.y_bottom.min(candidate.y_bottom) - self.y_top.max(candidate.y_top))
-            .max(0.0);
-        let min_h = self.avg_height.min(candidate.height).max(1e-6);
-        let overlap_ratio = v_overlap / min_h;
-        let center_diff = (self.y_center - candidate.y_center).abs();
-
-        if overlap_ratio >= LINE_OVERLAP_THRESHOLD || center_diff < LINE_CENTER_DIFF_RATIO * min_h {
-            Some(center_diff)
-        } else {
-            None
-        }
+        Some(center_diff)
     }
 }
 
@@ -220,6 +272,7 @@ pub fn reconstruct_lines(
         .filter_map(|obs| TextBox::from_vision(obs, image_width, image_height))
         .collect();
 
+    let boxes = clean_boxes(boxes);
     if boxes.is_empty() {
         return Vec::new();
     }
@@ -444,25 +497,22 @@ fn emit_region(boxes: &[TextBox]) -> Vec<String> {
     let heights: Vec<f64> = lines.iter().map(|l| l.avg_height).collect();
     let median_h = lower_median(&heights).max(1e-6);
 
-    let v_gaps: Vec<f64> = lines
+    // Bounding boxes can overlap even across distinct rows. Measure the
+    // center-to-center pitch instead of inferring spacing from glyph edges.
+    let pitches: Vec<_> = lines
         .windows(2)
-        .map(|pair| (pair[1].y_top - pair[0].y_bottom).max(0.0))
+        .map(|pair| pair[1].y_center - pair[0].y_center)
         .collect();
-    let baseline_gap = if v_gaps.len() >= 2 {
-        lower_median(&v_gaps)
-    } else {
-        0.0
-    };
+    let baseline_pitch = lower_median(&pitches);
 
     let mut out = Vec::with_capacity(lines.len());
     for (idx, line) in lines.iter().enumerate() {
         if idx > 0 {
-            let v_gap = v_gaps[idx - 1];
+            let v_gap = line.y_top - lines[idx - 1].y_bottom;
             let is_paragraph_break = if lines.len() == 2 {
                 v_gap > TWO_LINE_PARAGRAPH_HEIGHT_RATIO * median_h
             } else {
-                v_gap > PARAGRAPH_GAP_MULTIPLIER * baseline_gap
-                    && v_gap > PARAGRAPH_MIN_HEIGHT_RATIO * median_h
+                pitches[idx - 1] > PARAGRAPH_PITCH_RATIO * baseline_pitch && v_gap > 0.45 * median_h
             };
             if is_paragraph_break {
                 out.push(String::new());
@@ -479,8 +529,9 @@ fn emit_region(boxes: &[TextBox]) -> Vec<String> {
 fn cluster_visual_lines(boxes: &[TextBox]) -> Vec<VisualLine> {
     let mut sorted: Vec<TextBox> = boxes.to_vec();
     sorted.sort_by(|a, b| {
-        a.y_center
-            .total_cmp(&b.y_center)
+        b.height
+            .total_cmp(&a.height)
+            .then_with(|| a.y_center.total_cmp(&b.y_center))
             .then_with(|| a.x_left.total_cmp(&b.x_left))
     });
 
@@ -549,7 +600,13 @@ fn join_line_boxes(line: &VisualLine) -> String {
             {
                 let cjk_latin_touching = gap < TOUCHING_GAP_RATIO * ref_h
                     && (is_cjk_or_kana(prev_ch) != is_cjk_or_kana(next_ch));
-                if !cjk_latin_touching && needs_space_between(prev_ch, next_ch) {
+                let attached_punctuation = gap < 0.35 * ref_h
+                    && (matches!(next_ch, ',' | '.' | '!' | '?' | ':' | ';' | ')' | ']' | '}')
+                        || matches!(prev_ch, '(' | '[' | '{'));
+                if !attached_punctuation
+                    && !cjk_latin_touching
+                    && needs_space_between(prev_ch, next_ch)
+                {
                     out.push(' ');
                 }
             }
@@ -827,6 +884,80 @@ mod tests {
         ];
         let lines = reconstruct_lines(&obs, w, h);
         assert_eq!(lines, vec!["let a = 1;", "let b = 2;"]);
+    }
+
+    #[test]
+    fn separates_tight_staggered_rows_but_keeps_inline_fragments() {
+        let (w, h) = (500.0, 160.0);
+        let obs = [
+            obs_px("缩进的第二行", 145.0, 31.0, 150.0, 24.0, w, h),
+            obs_px("第一行", 20.0, 20.0, 80.0, 24.0, w, h),
+            obs_px("结束", 300.0, 34.0, 50.0, 20.0, w, h),
+        ];
+        assert_eq!(
+            reconstruct_lines(&obs, w, h),
+            ["第一行", "缩进的第二行结束"]
+        );
+    }
+
+    #[test]
+    fn detects_a_missing_row_even_when_vision_boxes_overlap() {
+        let (w, h) = (400.0, 160.0);
+        let obs = [
+            obs_px("一", 20.0, 10.0, 120.0, 26.0, w, h),
+            obs_px("二", 20.0, 31.0, 120.0, 26.0, w, h),
+            obs_px("三", 20.0, 73.0, 120.0, 26.0, w, h),
+            obs_px("四", 20.0, 94.0, 120.0, 26.0, w, h),
+        ];
+        assert_eq!(reconstruct_lines(&obs, w, h), ["一", "二", "", "三", "四"]);
+    }
+
+    #[test]
+    fn uneven_glyph_heights_do_not_create_blank_rows() {
+        let (w, h) = (400.0, 200.0);
+        let obs = [
+            obs_px("大标题", 20.0, 10.0, 150.0, 36.0, w, h),
+            obs_px("正文", 20.0, 55.0, 100.0, 18.0, w, h),
+            obs_px("下一行", 20.0, 91.0, 100.0, 18.0, w, h),
+        ];
+        assert_eq!(reconstruct_lines(&obs, w, h), ["大标题", "正文", "下一行"]);
+    }
+
+    #[test]
+    fn suppresses_overlapping_duplicates_but_preserves_real_repetitions() {
+        let (w, h) = (400.0, 180.0);
+        let mut shadow = obs_px("重影|", 21.0, 21.0, 53.0, 23.0, w, h);
+        shadow.confidence = 0.2;
+        let mut obs = [
+            shadow,
+            obs_px("影", 45.0, 20.0, 24.0, 23.0, w, h),
+            obs_px("重影", 20.0, 20.0, 50.0, 24.0, w, h),
+            obs_px("重影", 21.0, 19.0, 49.0, 24.0, w, h),
+            obs_px("重影", 75.0, 20.0, 50.0, 24.0, w, h),
+            obs_px("重影", 20.0, 44.0, 50.0, 24.0, w, h),
+        ];
+        for _ in 0..2 {
+            assert_eq!(reconstruct_lines(&obs, w, h), ["重影重影", "重影"]);
+            obs.reverse();
+        }
+    }
+
+    #[test]
+    fn drops_isolated_specks_without_losing_real_punctuation_or_code() {
+        let (w, h) = (400.0, 160.0);
+        let mut speck = obs_px("|", 380.0, 5.0, 3.0, 8.0, w, h);
+        speck.confidence = 0.3;
+        let mut dot = obs_px(".", 135.0, 45.0, 4.0, 5.0, w, h);
+        dot.confidence = 0.15;
+        let obs = [
+            speck,
+            obs_px("Hello\u{200b}", 20.0, 30.0, 55.0, 22.0, w, h),
+            obs_px(", world", 77.0, 30.0, 57.0, 22.0, w, h),
+            dot,
+            obs_px("}", 20.0, 60.0, 10.0, 22.0, w, h),
+        ];
+        assert_eq!(reconstruct_lines(&obs, w, h), ["Hello, world.", "}"]);
+        assert_eq!(reconstruct_lines(&obs[..1], w, h), ["|"]);
     }
 
     #[test]

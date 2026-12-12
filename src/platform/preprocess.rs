@@ -88,7 +88,7 @@ fn shared_ci_context() -> &'static CIContext {
         .0
 }
 
-/// Output of Pass 1 lightweight preprocessing.
+/// Image and geometry used to map OCR results back to the original crop.
 #[derive(Debug, Clone)]
 pub struct PreprocessedImage {
     pub image: CapturedImage,
@@ -552,8 +552,77 @@ pub fn preprocess_for_ocr(image: &CapturedImage) -> Result<PreprocessedImage> {
     })
 }
 
-/// Pass 2 enhanced preprocessing triggered ONLY when Pass 1 returned empty or
-/// average confidence `< 0.55`.
+/// Last resort for tightly set text that Vision reads as one tall row.
+/// Locate narrow valleys in the horizontal ink profile, insert background
+/// there without resizing any glyphs, and remember the original row positions.
+pub(super) fn separate_dense_rows(
+    image: &CapturedImage,
+) -> Result<Option<(CapturedImage, Vec<usize>)>> {
+    let (w, h) = (image.width() as usize, image.height() as usize);
+    // Bound rasterization and avoid applying a document heuristic to large photos.
+    if w == 0 || h < 16 || w.max(h) > 2048 || w * h > 2_000_000 {
+        return Ok(None);
+    }
+    let rgba = rasterize_premul_rgba(image.cg_image(), w, h)?;
+    let bg = sample_border_median_rgb(w as u32, h as u32, &rgba);
+    let stride = w * 4;
+    let ink: Vec<usize> = rgba
+        .chunks_exact(stride)
+        .map(|row| {
+            row.chunks_exact(4)
+                .map(|p| (0..3).map(|i| p[i].abs_diff(bg[i]) as usize).sum::<usize>())
+                .sum()
+        })
+        .collect();
+    let peak = ink.iter().copied().max().unwrap_or_default();
+    let mut bands = Vec::new();
+    let mut start = 0;
+    for (y, &value) in ink.iter().chain([&0]).enumerate() {
+        if value * 4 <= peak {
+            if y - start >= 8 {
+                bands.push(start..y);
+            }
+            start = y + 1;
+        }
+    }
+    // Only split close, similarly sized bands. Avoid cutting inside ordinary
+    // glyphs, adding space between paragraphs, or altering irregular layouts.
+    let mut gaps = Vec::new();
+    for pair in bands.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        let height = a.len().min(b.len());
+        if b.start - a.end <= height / 3 && a.len().max(b.len()) <= height * 3 / 2 {
+            gaps.push(((a.end + b.start) / 2, height / 2));
+        }
+    }
+    let new_h = h + gaps.iter().map(|&(_, size)| size).sum::<usize>();
+    if gaps.is_empty() || new_h > MAX_IMAGE_DIMENSION as usize {
+        return Ok(None);
+    }
+    let mut pixels = Vec::with_capacity(new_h * stride);
+    let mut original_rows = Vec::with_capacity(new_h);
+    let mut gaps = gaps.into_iter().peekable();
+    let background = [bg[0], bg[1], bg[2], 255].repeat(w);
+    for (y, row) in rgba.chunks_exact(stride).enumerate() {
+        if let Some(&(split, size)) = gaps.peek()
+            && split == y
+        {
+            for _ in 0..size {
+                pixels.extend_from_slice(&background);
+                original_rows.push(y);
+            }
+            gaps.next();
+        }
+        pixels.extend_from_slice(row);
+        original_rows.push(y);
+    }
+    Ok(Some((
+        CapturedImage::from_rgba(w as u32, new_h as u32, &pixels)?,
+        original_rows,
+    )))
+}
+
+/// Pass 2 enhanced preprocessing for empty or uncertain recognition results.
 ///
 /// Applies:
 /// - 2× Lanczos upscaling (if size permits `<= 4096px`; capped at 2× so we never
@@ -564,8 +633,15 @@ pub fn preprocess_for_retry(
     original: &CapturedImage,
     pass1_already_upscaled: bool,
 ) -> Result<CapturedImage> {
+    Ok(preprocess_retry_with_geometry(original, pass1_already_upscaled)?.image)
+}
+
+pub(super) fn preprocess_retry_with_geometry(
+    original: &CapturedImage,
+    pass1_already_upscaled: bool,
+) -> Result<PreprocessedImage> {
     if original.is_empty() {
-        return Ok(original.clone());
+        return preprocess_for_ocr(original);
     }
 
     // First honor the 4096px OOM guard on the base image.
@@ -603,10 +679,11 @@ pub fn preprocess_for_retry(
         Some((RETRY_UNSHARP_RADIUS, RETRY_UNSHARP_INTENSITY)),
     )?;
 
-    Ok(CapturedImage::from_cg_image_with_scale(
-        enhanced,
-        original.backing_scale(),
-    ))
+    Ok(PreprocessedImage {
+        image: CapturedImage::from_cg_image_with_scale(enhanced, original.backing_scale()),
+        was_upscaled: do_upscale,
+        padding_px: if do_upscale { padding * 2 } else { padding },
+    })
 }
 
 // ── Native macOS ImageIO loading (`Open Image…`) ─────────────────────────────
@@ -766,6 +843,32 @@ mod tests {
         assert_eq!(oversize_target_dimensions(4096, 2048), None);
         assert_eq!(oversize_target_dimensions(6000, 4000), Some((4096, 2731)));
         assert_eq!(oversize_target_dimensions(3000, 6000), Some((2048, 4096)));
+    }
+
+    #[test]
+    fn dense_row_spacing_is_reversible_and_leaves_normal_gaps_alone() {
+        for bg in [0u8, 255] {
+            for gap in [2, 10] {
+                let mut pixels = vec![255; 80 * 64 * 4];
+                for (i, px) in pixels.chunks_exact_mut(4).enumerate() {
+                    let (x, y) = (i % 80, i / 80);
+                    let ink = (10..70).contains(&x)
+                        && ((5..17).contains(&y) || (17 + gap..29 + gap).contains(&y));
+                    px[..3].fill(if ink { 255 - bg } else { bg });
+                }
+                let image = CapturedImage::from_rgba(80, 64, &pixels).unwrap();
+                let spaced = separate_dense_rows(&image).unwrap();
+                if gap == 10 {
+                    assert!(spaced.is_none());
+                } else {
+                    let (spaced, rows) = spaced.unwrap();
+                    assert_eq!(spaced.height(), 70);
+                    assert_eq!(rows[10], 10);
+                    assert_eq!(rows[31], 25);
+                    assert_eq!(rows.last(), Some(&63));
+                }
+            }
+        }
     }
 
     #[test]

@@ -460,6 +460,44 @@ fn vision_cjk_english_paragraph_spacing_and_blank_line() {
 }
 
 #[test]
+fn vision_dense_mixed_text_keeps_repeated_rows_and_one_blank_line() {
+    let mut settings = AppSettings::default();
+    settings.set_recognition_languages(vec![
+        RecognitionLanguage::SimplifiedChinese,
+        RecognitionLanguage::English,
+    ]);
+    // 17px pitch can cause Vision to merge two rows into one detection.
+    // At 20px it can detect all rows while their bounding boxes still overlap.
+    for pitch in [17.0, 18.0, 20.0] {
+        let rows = [
+            ("第一行：检查多行文本识别。", 0.0),
+            ("第二行：Hello, Vision 123", 1.0),
+            ("第三行：保留原来的换行。", 3.0),
+            ("第三行：保留原来的换行。", 4.0),
+        ];
+        let items = rows.map(|(text, row)| TextDrawSpec {
+            text,
+            x: 16.0,
+            y_from_top: 32.0 + row * pitch,
+            font: "PingFangSC-Regular",
+            size: 18.0,
+        });
+        let image = render_text_image(360, 140, &items);
+        let lines = recognize_text(&image, &settings).expect("Vision OCR on tightly spaced lines");
+        assert_eq!(
+            lines,
+            [rows[0].0, rows[1].0, "", rows[2].0, rows[3].0],
+            "pitch {pitch}"
+        );
+        settings.keep_line_breaks = false;
+        assert_eq!(
+            settings.format_text(&lines),
+            "第一行：检查多行文本识别。第二行：Hello, Vision 123\n第三行：保留原来的换行。第三行：保留原来的换行。"
+        );
+    }
+}
+
+#[test]
 fn vision_rust_code_disabling_language_correction_preserves_symbols_and_speeds_up() {
     let image = rust_code_image();
 

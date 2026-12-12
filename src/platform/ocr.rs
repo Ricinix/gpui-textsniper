@@ -4,8 +4,8 @@
 //! - Safe Latin-only `Fast` mode gate (automatically falls back to `Accurate`
 //!   whenever any CJK or non-Latin language is active),
 //! - Lightweight lossless Pass 1 preprocessing (edge padding + small/1x 2× upscale),
-//! - Two-stage low-confidence / empty-result automatic fallback retry (Pass 2)
-//!   with quality-based candidate selection.
+//! - Confidence-based retry and localized corrections, with a final fallback
+//!   for tightly spaced rows on small, low-confidence captures.
 
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -23,14 +23,16 @@ use crate::ocr_layout::{TextObservation, reconstruct_lines};
 use crate::settings::AppSettings;
 
 use super::capture::CapturedImage;
-use super::preprocess::{preprocess_for_ocr, preprocess_for_retry};
+use super::preprocess::{
+    PreprocessedImage, preprocess_for_ocr, preprocess_retry_with_geometry, separate_dense_rows,
+};
 
 const WARMUP_WIDTH: u32 = 64;
 const WARMUP_HEIGHT: u32 = 32;
 
-/// Minimum Pass 1 average confidence in `Accurate` mode to return immediately
-/// without triggering a Pass 2 enhanced retry.
+/// Confidence thresholds for the whole image and for a single weak region.
 pub const LOW_CONFIDENCE_THRESHOLD: f32 = 0.55;
+const WEAK_REGION_THRESHOLD: f32 = 0.35;
 
 /// Minimum Pass 1 average confidence in `Fast` mode to return immediately.
 /// Apple Vision's `VNRequestTextRecognitionLevel::Fast` caps confidence at
@@ -101,28 +103,69 @@ pub fn non_whitespace_char_count(lines: &[String]) -> usize {
         .count()
 }
 
-/// Composite quality score balancing effective character yield and confidence
-/// when deciding between Pass 1 and Pass 2 retry candidates.
-pub fn quality_score(non_ws_chars: usize, avg_confidence: f32) -> f32 {
-    if non_ws_chars == 0 {
-        return 0.0;
-    }
-    let conf = avg_confidence.clamp(0.0, 1.0);
-    (non_ws_chars as f32).powf(0.6) * (0.25 + conf)
+/// Extra characters are not evidence of a better reading. Require a confidence
+/// gain and guard against a retry that recognized only a fraction of the text.
+fn improves_reading(chars: usize, conf: f32, retry_chars: usize, retry_conf: f32) -> bool {
+    retry_chars > 0
+        && retry_chars >= chars.saturating_mul(2).div_ceil(3)
+        && retry_conf >= conf + 0.05
 }
 
-/// Select the better result between Pass 1 and Pass 2 retry based on non-empty
-/// yield and composite quality (effective characters × confidence).
 pub fn pick_better_ocr_result(pass1: OcrPassResult, pass2: OcrPassResult) -> OcrPassResult {
     if pass1.lines.is_empty() {
         return pass2;
     }
-    if pass2.lines.is_empty() {
-        return pass1;
+    let rows = |pass: &OcrPassResult| pass.lines.iter().filter(|s| !s.is_empty()).count();
+    if rows(&pass2) >= rows(&pass1)
+        && improves_reading(
+            pass1.non_ws_chars,
+            pass1.avg_confidence,
+            pass2.non_ws_chars,
+            pass2.avg_confidence,
+        )
+    {
+        pass2
+    } else {
+        pass1
     }
-    let score1 = quality_score(pass1.non_ws_chars, pass1.avg_confidence);
-    let score2 = quality_score(pass2.non_ws_chars, pass2.avg_confidence);
-    if score2 > score1 { pass2 } else { pass1 }
+}
+
+/// The two passes have different borders, and possibly different scales.
+/// Undo the border in normalized Vision coordinates before comparing regions.
+fn remove_padding(obs: &mut TextObservation, width: u32, height: u32, padding: u32) {
+    let px = padding as f64 / width as f64;
+    let py = padding as f64 / height as f64;
+    obs.x = (obs.x - px) / (1.0 - 2.0 * px);
+    obs.y = (obs.y - py) / (1.0 - 2.0 * py);
+    obs.width /= 1.0 - 2.0 * px;
+    obs.height /= 1.0 - 2.0 * py;
+}
+
+/// Keep the original layout and all confident text when only part of an
+/// image is uncertain. A split/merged row must never replace a different row.
+fn refine_weak_regions(first: &mut [TextObservation], retry: &[TextObservation], threshold: f32) {
+    let count = |s: &str| s.chars().filter(|c| !c.is_whitespace()).count();
+    for region in first.iter_mut().filter(|r| r.confidence < threshold) {
+        let best = retry
+            .iter()
+            .filter(|r| {
+                let dx = (region.x + region.width).min(r.x + r.width) - region.x.max(r.x);
+                let dy = (region.y + region.height).min(r.y + r.height) - region.y.max(r.y);
+                dx >= 0.7 * region.width.max(r.width) && dy >= 0.6 * region.height.max(r.height)
+            })
+            .max_by(|a, b| a.confidence.total_cmp(&b.confidence));
+        if let Some(r) = best
+            && improves_reading(
+                count(&region.text),
+                region.confidence,
+                count(&r.text),
+                r.confidence,
+            )
+        {
+            region.text.clone_from(&r.text);
+            region.confidence = r.confidence;
+        }
+    }
 }
 
 /// Silently warm up Vision's text recognition pipeline using a tiny in-memory
@@ -189,13 +232,9 @@ pub fn warmup_vision(settings: &AppSettings) -> Result<()> {
 fn run_vision_text_request(
     image: &CapturedImage,
     settings: &AppSettings,
-) -> Result<OcrPassResult> {
+) -> Result<Vec<TextObservation>> {
     if image.is_empty() {
-        return Ok(OcrPassResult {
-            lines: Vec::new(),
-            avg_confidence: 0.0,
-            non_ws_chars: 0,
-        });
+        return Ok(Vec::new());
     }
 
     let handler = unsafe {
@@ -272,18 +311,32 @@ fn run_vision_text_request(
         }
     }
 
-    let avg_conf = average_confidence(&observations);
-    let lines = reconstruct_lines(
-        &observations,
-        image.width() as f64,
-        image.height() as f64,
-    );
-    let non_ws_chars = non_whitespace_char_count(&lines);
-    Ok(OcrPassResult {
+    Ok(observations)
+}
+
+fn summarize(observations: &[TextObservation], image: &CapturedImage) -> OcrPassResult {
+    let lines = reconstruct_lines(observations, image.width() as f64, image.height() as f64);
+    OcrPassResult {
+        avg_confidence: average_confidence(observations),
+        non_ws_chars: non_whitespace_char_count(&lines),
         lines,
-        avg_confidence: avg_conf,
-        non_ws_chars,
-    })
+    }
+}
+
+fn recognize_preprocessed(
+    prep: &PreprocessedImage,
+    settings: &AppSettings,
+) -> Result<Vec<TextObservation>> {
+    let mut observations = run_vision_text_request(&prep.image, settings)?;
+    for obs in &mut observations {
+        remove_padding(
+            obs,
+            prep.image.width(),
+            prep.image.height(),
+            prep.padding_px,
+        );
+    }
+    Ok(observations)
 }
 
 /// Run raw single-pass Apple Vision OCR directly on `image` without preprocessing
@@ -292,61 +345,87 @@ pub fn recognize_text_raw_with_metrics(
     image: &CapturedImage,
     settings: &AppSettings,
 ) -> Result<OcrPassResult> {
-    run_vision_text_request(image, settings)
+    Ok(summarize(&run_vision_text_request(image, settings)?, image))
 }
 
 /// Run raw single-pass Apple Vision OCR directly on `image` without preprocessing
 /// or Pass 2 retry (useful for diagnostics and A/B integration benchmarks).
 pub fn recognize_text_raw(image: &CapturedImage, settings: &AppSettings) -> Result<Vec<String>> {
-    Ok(run_vision_text_request(image, settings)?.lines)
+    Ok(recognize_text_raw_with_metrics(image, settings)?.lines)
 }
 
-/// Run full P1 OCR pipeline:
-/// 1. Pass 1 lightweight lossless preprocessing + Vision recognition.
-/// 2. If Pass 1 returns non-empty text with average confidence `>= 0.55`,
-///    return immediately (zero extra overhead on normal screenshots).
-/// 3. Otherwise automatically trigger Pass 2 enhanced retry (2× Lanczos +
-///    32px border-color padding + mild `CIUnsharpMask`) and pick the superior result.
+fn recognize_dense_rows(
+    image: &CapturedImage,
+    settings: &AppSettings,
+) -> Result<Option<OcrPassResult>> {
+    let Some((spaced, original_rows)) = separate_dense_rows(image)? else {
+        return Ok(None);
+    };
+    let mut observations = recognize_preprocessed(&preprocess_for_ocr(&spaced)?, settings)?;
+    // Map line centers back to the unmodified crop so artificial gaps cannot
+    // leak into paragraph spacing or table layout.
+    for obs in &mut observations {
+        let center = (1.0 - obs.y - obs.height / 2.0) * spaced.height() as f64;
+        let index = (center as usize).min(original_rows.len() - 1);
+        let offset = (index - original_rows[index]) as f64;
+        obs.height *= spaced.height() as f64 / image.height() as f64;
+        obs.y = 1.0 - (center - offset) / image.height() as f64 - obs.height / 2.0;
+    }
+    Ok(Some(summarize(&observations, image)))
+}
+
+/// Retry for an empty result, low overall confidence, or a weak region
+/// hidden by a high average. A failed retry never loses the first reading.
 pub fn recognize_text(image: &CapturedImage, settings: &AppSettings) -> Result<Vec<String>> {
     if image.is_empty() {
         return Ok(Vec::new());
     }
 
     let prep = preprocess_for_ocr(image)?;
-    let pass1 = run_vision_text_request(&prep.image, settings)?;
-
-    let threshold = if settings.should_use_fast_recognition() {
+    let mut first = recognize_preprocessed(&prep, settings)?;
+    let fast = settings.should_use_fast_recognition();
+    let threshold = if fast {
         FAST_LOW_CONFIDENCE_THRESHOLD
     } else {
         LOW_CONFIDENCE_THRESHOLD
     };
-    if !pass1.lines.is_empty() && pass1.avg_confidence >= threshold {
-        return Ok(pass1.lines);
+    let avg = average_confidence(&first);
+    let layout = |regions: &[TextObservation]| {
+        reconstruct_lines(regions, image.width() as f64, image.height() as f64)
+    };
+    if avg >= threshold && first.iter().all(|r| r.confidence >= WEAK_REGION_THRESHOLD) {
+        return Ok(layout(&first));
     }
 
     tracing::debug!(
-        pass1_lines = pass1.lines.len(),
-        pass1_conf = pass1.avg_confidence,
-        "triggering Pass 2 enhanced OCR retry"
+        pass1_regions = first.len(),
+        pass1_conf = avg,
+        "retrying Vision OCR"
     );
-
-    let retry_image = match preprocess_for_retry(image, prep.was_upscaled) {
-        Ok(img) => img,
+    let retry = preprocess_retry_with_geometry(image, prep.was_upscaled)
+        .and_then(|prep| recognize_preprocessed(&prep, settings));
+    let retry = match retry {
+        Ok(result) => result,
         Err(err) => {
-            tracing::debug!("Pass 2 preprocessing failed ({err:#}); returning Pass 1 result");
-            return Ok(pass1.lines);
+            tracing::debug!("Pass 2 failed ({err:#}); returning Pass 1 result");
+            return Ok(layout(&first));
         }
     };
 
-    let pass2 = match run_vision_text_request(&retry_image, settings) {
-        Ok(res) => res,
-        Err(err) => {
-            tracing::debug!("Pass 2 OCR failed ({err:#}); returning Pass 1 result");
-            return Ok(pass1.lines);
-        }
-    };
-
-    Ok(pick_better_ocr_result(pass1, pass2).lines)
+    if avg >= threshold {
+        refine_weak_regions(&mut first, &retry, WEAK_REGION_THRESHOLD);
+        return Ok(layout(&first));
+    }
+    let best = pick_better_ocr_result(summarize(&first, image), summarize(&retry, image));
+    if best.avg_confidence < WEAK_REGION_THRESHOLD
+        && !fast
+        && let Ok(Some(dense)) = recognize_dense_rows(image, settings)
+        && dense.avg_confidence >= LOW_CONFIDENCE_THRESHOLD
+        && dense.lines.len() >= 2
+    {
+        return Ok(pick_better_ocr_result(best, dense).lines);
+    }
+    Ok(best.lines)
 }
 
 #[cfg(test)]
@@ -371,6 +450,56 @@ mod tests {
             TextObservation::new("world", 0.8, 0.2, 0.0, 0.2, 0.1),
         ];
         assert!((average_confidence(&obs) - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn retry_does_not_reward_noise_or_drop_rows() {
+        let first = pass(&["Hello", "world"], 0.5);
+        for retry in [
+            pass(&["Hello|", "world!"], 0.5),
+            pass(&["Hello", "world", "|"], 0.45),
+            pass(&["Hello world"], 0.95),
+        ] {
+            assert_eq!(pick_better_ocr_result(first.clone(), retry), first);
+        }
+        let recovered = pass(&["Hello", "world", "again"], 0.8);
+        assert_eq!(pick_better_ocr_result(first, recovered.clone()), recovered);
+    }
+
+    #[test]
+    fn retry_aligns_different_padding_and_scale_and_only_corrects_weak_text() {
+        // Both passes see the same 200x100 crop, the retry at 2x scale.
+        let mut weak = TextObservation::new(
+            "文本|",
+            0.3,
+            44.0 / 248.0,
+            54.0 / 148.0,
+            60.0 / 248.0,
+            20.0 / 148.0,
+        );
+        remove_padding(&mut weak, 248, 148, 24);
+        let mut fixed = TextObservation::new(
+            "文本",
+            0.9,
+            72.0 / 464.0,
+            92.0 / 264.0,
+            120.0 / 464.0,
+            40.0 / 264.0,
+        );
+        remove_padding(&mut fixed, 464, 264, 32);
+        let mut first = [
+            TextObservation::new("标题", 0.98, 0.1, 0.6, 0.3, 0.2),
+            weak,
+            TextObservation::new("未匹配", 0.3, 0.1, 0.05, 0.3, 0.2),
+        ];
+        let retry = [
+            fixed,
+            TextObservation::new("标题!", 1.0, 0.1, 0.6, 0.3, 0.2),
+            TextObservation::new("相邻列", 1.0, 0.6, 0.3, 0.3, 0.2),
+        ];
+        assert!(average_confidence(&first[..2]) >= LOW_CONFIDENCE_THRESHOLD);
+        refine_weak_regions(&mut first, &retry, WEAK_REGION_THRESHOLD);
+        assert_eq!(first.map(|o| o.text), ["标题", "文本", "未匹配"]);
     }
 
     #[test]
