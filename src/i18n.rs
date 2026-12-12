@@ -299,6 +299,54 @@ impl Locale {
         self.pick("Grant…", "去授权…")
     }
 
+    pub fn permission_recovery_hint(self) -> &'static str {
+        self.pick(
+            "Restart after granting access. If capture still fails after an update, request access again.",
+            "授权后请重启应用。如果更新后仍无法截屏，请重新授权。",
+        )
+    }
+
+    pub fn restart_button(self) -> &'static str {
+        self.pick("Restart App", "重启应用")
+    }
+
+    pub fn reauthorize_button(self) -> &'static str {
+        self.pick("Request Again…", "重新授权…")
+    }
+
+    pub fn reset_permission_title(self) -> &'static str {
+        self.pick("Reset Screen Recording permission?", "重置屏幕录制权限？")
+    }
+
+    pub fn reset_permission_detail(self) -> &'static str {
+        self.pick(
+            "This clears only GPUI TextSniper’s Screen Recording permission. The app will restart and ask for access again. Allow access in System Settings, then quit and reopen the app.",
+            "仅清除 GPUI TextSniper 的屏幕录制授权记录。应用会自动重启并重新申请权限。请在系统设置中允许访问，然后退出并重新打开应用。",
+        )
+    }
+
+    pub fn reset_and_restart(self) -> &'static str {
+        self.pick("Reset and Restart", "重置并重启")
+    }
+
+    pub fn cancel_button(self) -> &'static str {
+        self.pick("Cancel", "取消")
+    }
+
+    pub fn reset_permission_failed(self) -> &'static str {
+        self.pick(
+            "Couldn’t reset Screen Recording permission",
+            "无法重置屏幕录制权限",
+        )
+    }
+
+    pub fn manual_permission_recovery(self) -> &'static str {
+        self.pick(
+            "In System Settings, select GPUI TextSniper and click − to remove it. Click + to add the current app, enable access, then quit and reopen the app.",
+            "请在系统设置中选中 GPUI TextSniper，点击「−」移除旧记录，再点击「+」添加当前应用。开启权限后，退出并重新打开应用。",
+        )
+    }
+
     // ── Recognition page ──────────────────────────────────────────────────────
 
     pub fn language_correction_title(self) -> &'static str {

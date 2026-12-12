@@ -31,10 +31,16 @@ A **macOS-only** menu-bar OCR app inspired by [TextSniper](https://textsniper.ap
 
 | Permission | Why | How |
 |---|---|---|
-| **Screen Recording** | Capture pixels from the selected region | System Settings → Privacy & Security → Screen Recording → enable *GPUI TextSniper*. The app prompts on first capture and can open the settings pane. |
+| **Screen Recording** | Capture pixels from the selected region | System Settings → Privacy & Security → Screen Recording → enable *GPUI TextSniper*. The app requests access on first launch and can open the settings pane. |
 | **Accessibility** | **Not required** for the default Carbon global hotkeys | Only needed if you later replace hotkeys with an event tap. |
 
 After granting Screen Recording, **quit and relaunch** the app so the new TCC decision applies.
+
+If capture fails after an update even though access is enabled, restart the app first. If capture still fails, follow these steps.
+
+1. Launch the updated `.app` and choose **Settings → General → Screen Recording → Request Again…** from the menu bar.
+2. Choose **Reset and Restart**. This clears only GPUI TextSniper’s Screen Recording decision. The app restarts and requests access again.
+3. Allow access in System Settings, then click **Restart App** in the app’s settings. If the reset fails, use **−** in System Settings to remove the old entry and **+** to add the updated `.app`.
 
 ## Build
 
@@ -54,7 +60,7 @@ open "target/GPUI TextSniper.app"
 bash packaging/dmg.sh
 ```
 
-Set `SIGN_IDENTITY="Your Certificate Name"` when running `bundle.sh` or `dmg.sh` to sign with a Keychain certificate (keeps Screen Recording permission stable across rebuilds).
+The default ad hoc signature depends on the code hash, so rebuilding can invalidate prior grants. If you have a stable signing identity, use the same certificate for each build by setting `SIGN_IDENTITY="Your Certificate Name"` when running `bundle.sh` or `dmg.sh`.
 
 The bundle’s `Info.plist` sets `LSUIElement=true` and includes a Screen Recording usage description.
 

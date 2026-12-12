@@ -37,12 +37,11 @@ if [[ -f "$ROOT/packaging/AppIcon.icns" ]]; then
     || /usr/libexec/PlistBuddy -c "Set :CFBundleIconFile AppIcon" "$CONTENTS/Info.plist"
 fi
 
-# Optional code signing (set SIGN_IDENTITY to a Keychain certificate name to keep
-# macOS TCC Screen Recording permissions stable across rebuilds).
-if [[ -n "${SIGN_IDENTITY:-}" ]]; then
-  echo "==> Signing with identity: $SIGN_IDENTITY"
-  codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"
-fi
+# Sign the assembled bundle so the signature uses its CFBundleIdentifier.
+# Ad hoc signing still ties the designated requirement to this build's hash.
+echo "==> Signing with identity: ${SIGN_IDENTITY:-ad hoc}"
+codesign --force --sign "${SIGN_IDENTITY:--}" "$APP_DIR"
+codesign --verify --strict "$APP_DIR"
 
 echo "==> Done: $APP_DIR"
 echo "Open with: open \"$APP_DIR\""

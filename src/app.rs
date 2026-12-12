@@ -257,14 +257,23 @@ fn clear_additive(handle: &AppHandle) {
     platform::clear_clipboard();
 }
 
-fn begin_capture(mode: CaptureMode, handle: &AppHandle, cx: &mut App) {
+fn check_capture_permission(handle: &AppHandle, cx: &mut App) -> bool {
     if let Err(err) = platform::ensure_screen_recording() {
         tracing::error!("{err}");
         platform::show_hud(HudKind::Warning, handle.locale().hud_permission_required());
-        platform::open_screen_recording_settings();
-        return;
+        if platform::supports_screen_recording_reset() {
+            // Offer both the normal grant flow and recovery for a stale entry.
+            ui::open_permission_settings(cx);
+        } else {
+            platform::open_screen_recording_settings();
+        }
+        return false;
     }
-    if OverlaySession::is_active() {
+    true
+}
+
+fn begin_capture(mode: CaptureMode, handle: &AppHandle, cx: &mut App) {
+    if !check_capture_permission(handle, cx) || OverlaySession::is_active() {
         return;
     }
 
@@ -304,6 +313,9 @@ fn capture_previous(handle: &AppHandle, cx: &mut App) {
         platform::show_hud(HudKind::Info, handle.locale().hud_no_previous_selection());
         return;
     };
+    if !check_capture_permission(handle, cx) {
+        return;
+    }
     let h = handle.clone();
     cx.spawn(async move |cx: &mut AsyncApp| {
         process_selection(rect, CaptureMode::Text, None, &h, cx).await;

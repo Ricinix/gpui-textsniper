@@ -30,7 +30,7 @@ pub use ocr::{
 pub use overlay::{CaptureMode, CaptureOutcome, OverlaySession, SelectionRect};
 pub use permission::{
     ensure_screen_recording, has_screen_recording, open_screen_recording_settings,
-    request_screen_recording,
+    request_screen_recording, reset_screen_recording, supports_screen_recording_reset,
 };
 pub use preprocess::{load_image_from_data, load_image_from_path};
 pub use status_item::{MenuCommand, StatusItem};

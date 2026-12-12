@@ -2,8 +2,9 @@
 
 use gpui::{
     App, AppContext, Bounds, ClipboardItem, Context, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, TaskExt,
-    Window, WindowBounds, WindowKind, WindowOptions, div, prelude::FluentBuilder, px, rgb, size,
+    KeyDownEvent, ParentElement, PromptButton, PromptLevel, Render, SharedString,
+    StatefulInteractiveElement, Styled, TaskExt, Window, WindowBounds, WindowKind, WindowOptions,
+    div, prelude::FluentBuilder, px, rgb, size,
 };
 
 use crate::app::{AppHandle, mutate_settings};
@@ -236,6 +237,7 @@ fn general_page(
 ) -> Vec<gpui::AnyElement> {
     vec![
         heading(t.tab_general()).into_any_element(),
+        permission_row(t, cx),
         ui_language_row(settings.ui_language, t, cx),
         toggle_row(
             "toggle-freeze-screen",
@@ -319,7 +321,6 @@ fn general_page(
             |s| s.launch_at_login = !s.launch_at_login,
         ),
         rate_row(settings.speech_rate, t, cx),
-        permission_row(t, cx),
     ]
 }
 
@@ -1251,65 +1252,138 @@ fn step_btn(
         }))
 }
 
+fn confirm_permission_reset(t: Locale, window: &mut Window, cx: &mut App) {
+    let answer = window.prompt(
+        PromptLevel::Warning,
+        t.reset_permission_title(),
+        Some(t.reset_permission_detail()),
+        &[
+            PromptButton::ok(t.reset_and_restart()),
+            PromptButton::cancel(t.cancel_button()),
+        ],
+        cx,
+    );
+    let settings = window.window_handle();
+    cx.spawn(async move |cx| {
+        if !matches!(answer.await, Ok(0)) {
+            return;
+        }
+        let result = cx
+            .background_executor()
+            .spawn(async { platform::reset_screen_recording() })
+            .await;
+        match result {
+            Ok(()) => cx.update(|cx| cx.restart()),
+            Err(err) => {
+                tracing::error!("Failed to reset Screen Recording permission: {err:#}");
+                let Ok(answer) = settings.update(cx, |_, window, cx| {
+                    window.prompt(
+                        PromptLevel::Warning,
+                        t.reset_permission_failed(),
+                        Some(t.manual_permission_recovery()),
+                        &[
+                            PromptButton::ok(t.open_settings_button()),
+                            PromptButton::cancel(t.cancel_button()),
+                        ],
+                        cx,
+                    )
+                }) else {
+                    return;
+                };
+                if matches!(answer.await, Ok(0)) {
+                    platform::open_screen_recording_settings();
+                }
+            }
+        }
+    })
+    .detach();
+}
+
 fn permission_row(t: Locale, cx: &mut Context<SettingsView>) -> gpui::AnyElement {
     let granted = platform::has_screen_recording();
+    let bundled = platform::supports_screen_recording_reset();
+    let button = |id: &'static str, label: &'static str| {
+        div()
+            .id(id)
+            .whitespace_nowrap()
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(0xf4f4f5))
+            .cursor_pointer()
+            .child(label)
+    };
     div()
         .w_full()
         .flex()
-        .items_center()
-        .justify_between()
-        .gap_4()
+        .flex_col()
+        .gap_2()
         .px_3()
         .py_3()
         .rounded_lg()
         .bg(rgb(0xffffff))
         .child(
             div()
-                .flex_1()
-                .min_w_0()
                 .flex()
-                .flex_col()
-                .gap_1()
+                .items_center()
+                .gap_3()
                 .child(
                     div()
-                        .w_full()
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .child(t.screen_recording_title()),
                 )
-                .child(
-                    div()
-                        .w_full()
-                        .text_sm()
-                        .text_color(rgb(0x71717a))
-                        .child(if granted {
-                            t.permission_granted()
-                        } else {
-                            t.permission_required_subtitle()
-                        }),
-                ),
+                .child(div().text_sm().text_color(rgb(0x71717a)).child(if granted {
+                    t.permission_granted()
+                } else {
+                    t.permission_required_subtitle()
+                })),
         )
+        .when(bundled, |row| {
+            row.child(
+                div()
+                    .text_sm()
+                    .text_color(rgb(0x71717a))
+                    .child(t.permission_recovery_hint()),
+            )
+        })
         .child(
             div()
-                .id("open-perm")
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .px_3()
-                .py_1()
-                .rounded_md()
-                .bg(rgb(0x2563eb))
-                .text_color(rgb(0xffffff))
-                .cursor_pointer()
-                .child(if granted {
-                    t.open_settings_button()
-                } else {
-                    t.grant_button()
-                })
-                .on_click(cx.listener(|_, _, _, _cx| {
-                    if !platform::has_screen_recording() {
-                        let _ = platform::request_screen_recording();
-                    }
-                    platform::open_screen_recording_settings();
-                })),
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .text_sm()
+                .child(
+                    button(
+                        "open-perm",
+                        if granted {
+                            t.open_settings_button()
+                        } else {
+                            t.grant_button()
+                        },
+                    )
+                    .bg(rgb(0x2563eb))
+                    .text_color(rgb(0xffffff))
+                    .on_click(cx.listener(|_, _, _, _| {
+                        if !platform::has_screen_recording() {
+                            platform::request_screen_recording();
+                        }
+                        platform::open_screen_recording_settings();
+                    })),
+                )
+                .when(bundled, |buttons| {
+                    buttons
+                        .child(
+                            button("restart-app", t.restart_button())
+                                .on_click(cx.listener(|_, _, _, cx| cx.restart())),
+                        )
+                        .child(
+                            button("reset-perm", t.reauthorize_button()).on_click(cx.listener(
+                                move |_, _, window, cx| {
+                                    confirm_permission_reset(t, window, cx);
+                                },
+                            )),
+                        )
+                }),
         )
         .into_any_element()
 }
@@ -1347,6 +1421,23 @@ fn optional_hotkey(hk: &Option<crate::settings::Hotkey>, t: Locale) -> String {
         .unwrap_or_else(|| t.shortcut_not_set().into())
 }
 
+pub fn open_permission_settings(cx: &mut App) {
+    // Repeated capture hotkeys should bring the same recovery controls forward.
+    if let Some(settings) = cx.windows().iter().find_map(|w| w.downcast::<SettingsView>())
+        && settings
+            .update(cx, |view, window, cx| {
+                view.page = Page::General;
+                cx.notify();
+                window.activate_window();
+            })
+            .is_ok()
+    {
+        cx.activate(true);
+        return;
+    }
+    open_settings(cx);
+}
+
 pub fn open_settings(cx: &mut App) {
     let (ui_language, custom_words) = {
         let st = cx.global::<AppHandle>().state.lock().unwrap();
@@ -1366,7 +1457,17 @@ pub fn open_settings(cx: &mut App) {
             kind: WindowKind::Normal,
             ..Default::default()
         },
-        move |_window, cx| cx.new(|cx| SettingsView::new(&custom_words, cx)),
+        move |window, cx| {
+            cx.new(|cx| {
+                cx.observe_window_activation(window, |_, window, cx| {
+                    if window.is_window_active() {
+                        cx.notify();
+                    }
+                })
+                .detach();
+                SettingsView::new(&custom_words, cx)
+            })
+        },
     )
     .detach_and_log_err(cx);
     cx.activate(true);
